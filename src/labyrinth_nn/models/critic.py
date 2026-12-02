@@ -67,6 +67,13 @@ class CriticConfig:
     lr_schedule: str = "constant"
     warmup_ratio: float = 0.0
     min_lr_ratio: float = 0.02
+    ranking_loss_weight: float = 0.0
+    ranking_margin_min_diff: float = 0.15
+    ranking_temperature: float = 1.0
+    use_cross_rerank: bool = False
+    use_state_value_head: bool = False
+    state_value_loss_weight: float = 0.0
+    n_relic_queries: int = 1
 
     def __post_init__(self):
         if self.n_heads <= 0 or self.d_model <= 0 or self.d_model % self.n_heads:
@@ -76,6 +83,10 @@ class CriticConfig:
             raise ValueError("vocabularies, roster capacity, embedding tables and layer counts must be positive")
         if self.relic_max_len < 0:
             raise ValueError("relic_max_len must be nonnegative")
+        if self.n_relic_queries < 1 or self.ranking_temperature <= 0 or self.ranking_margin_min_diff < 0:
+            raise ValueError("invalid relic query count, ranking temperature or margin")
+        if self.state_value_loss_weight and not self.use_state_value_head:
+            raise ValueError("state value supervision requires the state value head")
         if self.damage_loss_mode not in ("legacy", "masked_nll", "huber_only"):
             raise ValueError("damage_loss_mode must be legacy, masked_nll or huber_only")
         if self.lr_schedule not in ("constant", "cosine"):
@@ -189,6 +200,10 @@ class ContextRosterEncoder(nn.Module):
         nn.init.normal_(self.null_relic_token, std=0.02)
         nn.init.normal_(self.null_roster_sink, std=0.02)
         self.relic_pool = MultiHeadAttention(config)
+        if config.n_relic_queries > 1:
+            self.relic_queries = nn.Parameter(torch.empty(1, config.n_relic_queries, d))
+            nn.init.normal_(self.relic_queries, std=0.02)
+            self.relic_summary = nn.Sequential(nn.Linear(config.n_relic_queries * d, d), nn.LayerNorm(d))
         self.layers = nn.ModuleList(_ContextLayer(config) for _ in range(config.n_context_layers))
         self.affinity = nn.Linear(d, 1)
         self.summary = nn.Sequential(nn.Linear(3 * d, d), nn.GELU(), nn.LayerNorm(d))
@@ -207,9 +222,15 @@ class ContextRosterEncoder(nn.Module):
             roster = roster + self.unit_feat_proj(roster_unit_feats.to(roster.dtype))
         null_relic = self.null_relic_token.expand(quest.shape[0], -1, -1)
         always = torch.ones_like(quest_idx.unsqueeze(1), dtype=torch.bool)
-        relic_keys = torch.cat((null_relic, self.relic_emb(relic_ids)), dim=1)
+        relic_tokens = self.relic_emb(relic_ids)
+        relic_keys = torch.cat((null_relic, relic_tokens), dim=1)
         relic_allow = torch.cat((always, relic_mask), dim=1).unsqueeze(1)
-        relic = self.relic_pool(null_relic, relic_keys, relic_allow)
+        if c.n_relic_queries == 1:
+            relic = self.relic_pool(null_relic, relic_keys, relic_allow)
+        else:
+            queries = self.relic_queries.expand(quest.shape[0], -1, -1)
+            pooled = self.relic_pool(queries, relic_keys, relic_allow)
+            relic = self.relic_summary(pooled.flatten(1)).unsqueeze(1)
         ctx = torch.cat((quest.unsqueeze(1), relic, enemies), dim=1)
         ctx_mask = torch.cat((always, always, enemy_mask), dim=1)
         sink = self.null_roster_sink.expand(quest.shape[0], -1, -1)
@@ -217,6 +238,16 @@ class ContextRosterEncoder(nn.Module):
             ctx, roster = layer(ctx, roster, ctx_mask, roster_mask, sink)
         affinity = self.affinity(roster).squeeze(-1) * roster_mask.to(roster.dtype)
         summary = self.summary(torch.cat((ctx[:, 0], ctx[:, 1], _masked_mean(ctx[:, 2:], enemy_mask)), dim=-1))
+        if c.use_cross_rerank:
+            env_mask = torch.cat((enemy_mask, relic_mask), dim=1)
+            env = torch.cat((ctx[:, 2:], relic_tokens), dim=1)
+            empty = ~env_mask.any(1, keepdim=True)
+            # Reuse the first padded enemy slot as a sink on completely empty rows.
+            first = torch.where(empty.unsqueeze(-1), null_relic, env[:, :1])
+            return roster, affinity, summary, {
+                "env_tokens": torch.cat((first, env[:, 1:]), dim=1),
+                "env_mask": torch.cat((empty | env_mask[:, :1], env_mask[:, 1:]), dim=1),
+            }
         return roster, affinity, summary
 
 
@@ -235,6 +266,8 @@ class SlotAwareTeamHead(nn.Module):
         if config.use_global_feats:
             self.synergy_proj = nn.Linear(config.team_synergy_dim, d)
         self.layers = nn.ModuleList(_AttentionBlock(config) for _ in range(config.n_team_layers))
+        if config.use_cross_rerank:
+            self.team_reads_env = _AttentionBlock(config)
         self.fusion = nn.Sequential(nn.Linear((3 + int(config.use_global_feats)) * d, d), nn.GELU(),
                                     nn.LayerNorm(d), nn.Dropout(config.dropout))
         self.outcome = nn.Linear(d, NUM_OUTCOME_CLASSES)
@@ -243,7 +276,7 @@ class SlotAwareTeamHead(nn.Module):
         self.time = nn.Linear(d, 1)
 
     def forward(self, roster_ctx, context_summary, team_roster_pos, team_slot_mask, *,
-                team_pos_matrix=None, team_synergy=None):
+                team_pos_matrix=None, team_synergy=None, env_tokens=None, env_mask=None):
         indices = team_roster_pos.unsqueeze(-1).expand(-1, -1, self.config.d_model)
         team = torch.gather(roster_ctx, 1, indices) + self.slot_emb(self.slots).unsqueeze(0)
         weight = team_slot_mask.unsqueeze(-1).to(team.dtype)
@@ -257,6 +290,8 @@ class SlotAwareTeamHead(nn.Module):
             bias = self.pos_bias(positions).permute(0, 3, 1, 2)
         for layer in self.layers:
             team = layer(team, team, allow, bias) * weight
+        if self.config.use_cross_rerank:
+            team = self.team_reads_env(team, env_tokens, env_mask.unsqueeze(1)) * weight
         parts = [_masked_mean(team, team_slot_mask), team[:, 0], context_summary]
         if self.config.use_global_feats:
             # The same sentinel can appear in the front gap even without attention bias (m1).
@@ -280,10 +315,17 @@ class TwoTowerBattleCritic(nn.Module):
         self.config = config
         self.tower_a = ContextRosterEncoder(config)
         self.tower_b = SlotAwareTeamHead(config)
+        if config.use_state_value_head:
+            d = config.d_model
+            self.state_value_head = nn.Sequential(nn.Linear(2 * d, d), nn.GELU(), nn.Linear(d, 1))
         self.register_buffer("log_temperature", torch.tensor(0.0, dtype=torch.float32))
 
     def calibrated_probs(self, logits: Tensor) -> Tensor:
         return F.softmax(logits / self.log_temperature.clamp(-4.0, 4.0).exp(), dim=-1)
+
+    def _state_value(self, roster, summary, mask):
+        value = self.state_value_head(torch.cat((summary, _masked_mean(roster, mask)), dim=-1))
+        return {"state_value_logit": value, "state_value": value.sigmoid()}
 
     def encode_context(self, batch):
         extra = {}
@@ -291,56 +333,92 @@ class TwoTowerBattleCritic(nn.Module):
             extra.update(enemy_feats=batch["enemy_feats"], roster_unit_feats=batch["roster_unit_feats"])
         if self.config.use_global_feats:
             extra["global_feats"] = batch["global_feats"]
-        return self.tower_a(*(batch[key] for key in _CONTEXT_IDS), **extra)
+        encoded = self.tower_a(*(batch[key] for key in _CONTEXT_IDS), **extra)
+        if self.config.use_state_value_head:
+            roster, affinity, summary = encoded[:3]
+            extras = encoded[3] if self.config.use_cross_rerank else {}
+            return roster, affinity, summary, {**extras, **self._state_value(roster, summary, batch["roster_mask"])}
+        return encoded
 
-    def score_team(self, roster_ctx, context_summary, batch):
+    def score_team(self, roster_ctx, context_summary, batch, *, env_tokens=None, env_mask=None,
+                   state_value_logit=None, state_value=None):
+        """Pass the optional fourth encode_context result as keyword arguments for cached scoring."""
         extra = {}
+        if self.config.use_cross_rerank:
+            extra.update(env_tokens=env_tokens, env_mask=env_mask)
         if self.config.use_pos_bias:
             extra["team_pos_matrix"] = batch["team_pos_matrix"]
         if self.config.use_global_feats:
             extra["team_synergy"] = batch["team_synergy"]
-        return self.tower_b(roster_ctx, context_summary, batch["team_roster_pos"], batch["team_slot_mask"], **extra)
+        team = self.tower_b(roster_ctx, context_summary, batch["team_roster_pos"], batch["team_slot_mask"], **extra)
+        if self.config.use_state_value_head:
+            if state_value_logit is None:
+                values = self._state_value(roster_ctx, context_summary, batch["roster_mask"])
+            else:
+                values = {"state_value_logit": state_value_logit,
+                          "state_value": state_value_logit.sigmoid() if state_value is None else state_value}
+            return (*team, values)
+        return team
 
     def forward(self, batch: Mapping[str, Any] | None = None, **inputs) -> dict[str, Tensor]:
         features = inputs if batch is None else batch
-        roster, affinity, context = self.encode_context(features)
-        logits, mean_logit, log_std, time = self.score_team(roster, context, features)
+        roster, affinity, context, *optional = self.encode_context(features)
+        extras = optional[0] if optional else {}
+        logits, mean_logit, log_std, time, *_ = self.score_team(roster, context, features, **extras)
         return {"outcome_logits": logits, "outcome_probs": self.calibrated_probs(logits),
                 "damage_mean_logit": mean_logit, "damage_mean": mean_logit.sigmoid(),
                 "damage_log_std": log_std, "damage_std": log_std.exp(), "win_rem_time": time,
-                "unit_affinity": affinity, "roster_ctx": roster, "context_summary": context}
+                "unit_affinity": affinity, "roster_ctx": roster, "context_summary": context, **extras}
 
 
 class TowerAOnnxWrapper(nn.Module):
-    output_names = ("roster_ctx", "unit_affinity", "context_summary")
-
     def __init__(self, critic: TwoTowerBattleCritic):
         super().__init__()
+        self.critic = critic
         self.encoder = critic.tower_a
+        outputs = ["roster_ctx", "unit_affinity", "context_summary"]
+        if critic.config.use_cross_rerank:
+            outputs.extend(("env_tokens", "env_mask"))
+        if critic.config.use_state_value_head:
+            outputs.append("state_value")
+        self.output_names = tuple(outputs)
         variants = {(False, False): self._ids, (True, False): self._static,
                     (False, True): self._global, (True, True): self._all_features}
         self.forward = variants[critic.config.use_static_feats, critic.config.use_global_feats]
         self.input_names = tuple(inspect.signature(self.forward).parameters)
 
+    def _encode(self, quest_idx, area_idx, difficulty_idx, enemy_ids, enemy_mask,
+                roster_unit_ids, roster_mask, relic_ids, relic_mask, **extra):
+        encoded = self.encoder(quest_idx, area_idx, difficulty_idx, enemy_ids, enemy_mask,
+                               roster_unit_ids, roster_mask, relic_ids, relic_mask, **extra)
+        roster, affinity, summary = encoded[:3]
+        outputs = [roster, affinity, summary]
+        if self.critic.config.use_cross_rerank:
+            extras = encoded[3]
+            outputs.extend((extras["env_tokens"], extras["env_mask"]))
+        if self.critic.config.use_state_value_head:
+            outputs.append(self.critic._state_value(roster, summary, roster_mask)["state_value"])
+        return tuple(outputs)
+
     def _ids(self, quest_idx, area_idx, difficulty_idx, enemy_ids, enemy_mask,
              roster_unit_ids, roster_mask, relic_ids, relic_mask):
-        return self.encoder(quest_idx, area_idx, difficulty_idx, enemy_ids, enemy_mask,
+        return self._encode(quest_idx, area_idx, difficulty_idx, enemy_ids, enemy_mask,
                             roster_unit_ids, roster_mask, relic_ids, relic_mask)
 
     def _static(self, quest_idx, area_idx, difficulty_idx, enemy_ids, enemy_mask,
                 roster_unit_ids, roster_mask, relic_ids, relic_mask, enemy_feats, roster_unit_feats):
-        return self.encoder(quest_idx, area_idx, difficulty_idx, enemy_ids, enemy_mask,
+        return self._encode(quest_idx, area_idx, difficulty_idx, enemy_ids, enemy_mask,
                             roster_unit_ids, roster_mask, relic_ids, relic_mask,
                             enemy_feats=enemy_feats, roster_unit_feats=roster_unit_feats)
 
     def _global(self, quest_idx, area_idx, difficulty_idx, enemy_ids, enemy_mask,
                 roster_unit_ids, roster_mask, relic_ids, relic_mask, global_feats):
-        return self.encoder(quest_idx, area_idx, difficulty_idx, enemy_ids, enemy_mask,
+        return self._encode(quest_idx, area_idx, difficulty_idx, enemy_ids, enemy_mask,
                             roster_unit_ids, roster_mask, relic_ids, relic_mask, global_feats=global_feats)
 
     def _all_features(self, quest_idx, area_idx, difficulty_idx, enemy_ids, enemy_mask,
                       roster_unit_ids, roster_mask, relic_ids, relic_mask, enemy_feats, roster_unit_feats, global_feats):
-        return self.encoder(quest_idx, area_idx, difficulty_idx, enemy_ids, enemy_mask,
+        return self._encode(quest_idx, area_idx, difficulty_idx, enemy_ids, enemy_mask,
                             roster_unit_ids, roster_mask, relic_ids, relic_mask,
                             enemy_feats=enemy_feats, roster_unit_feats=roster_unit_feats, global_feats=global_feats)
 
@@ -351,9 +429,17 @@ class TowerBOnnxWrapper(nn.Module):
     def __init__(self, critic: TwoTowerBattleCritic):
         super().__init__()
         self.critic = critic
-        variants = {(False, False): self._ids, (True, False): self._position,
-                    (False, True): self._synergy, (True, True): self._all_features}
-        self.forward = variants[critic.config.use_pos_bias, critic.config.use_global_feats]
+        variants = {
+            (False, False, False): self._ids,
+            (True, False, False): self._position,
+            (False, True, False): self._synergy,
+            (True, True, False): self._all_features,
+            (False, False, True): self._ids_cross,
+            (True, False, True): self._position_cross,
+            (False, True, True): self._synergy_cross,
+            (True, True, True): self._all_features_cross,
+        }
+        self.forward = variants[critic.config.use_pos_bias, critic.config.use_global_feats, critic.config.use_cross_rerank]
         self.input_names = tuple(inspect.signature(self.forward).parameters)
 
     def _predict(self, *args, **kwargs):
@@ -373,6 +459,26 @@ class TowerBOnnxWrapper(nn.Module):
         return self._predict(roster_ctx, context_summary, team_roster_pos, team_slot_mask,
                              team_pos_matrix=team_pos_matrix, team_synergy=team_synergy)
 
+    def _ids_cross(self, roster_ctx, context_summary, team_roster_pos, team_slot_mask, env_tokens, env_mask):
+        return self._predict(roster_ctx, context_summary, team_roster_pos, team_slot_mask,
+                             env_tokens=env_tokens, env_mask=env_mask)
+
+    def _position_cross(self, roster_ctx, context_summary, team_roster_pos, team_slot_mask,
+                        team_pos_matrix, env_tokens, env_mask):
+        return self._predict(roster_ctx, context_summary, team_roster_pos, team_slot_mask,
+                             team_pos_matrix=team_pos_matrix, env_tokens=env_tokens, env_mask=env_mask)
+
+    def _synergy_cross(self, roster_ctx, context_summary, team_roster_pos, team_slot_mask,
+                       team_synergy, env_tokens, env_mask):
+        return self._predict(roster_ctx, context_summary, team_roster_pos, team_slot_mask,
+                             team_synergy=team_synergy, env_tokens=env_tokens, env_mask=env_mask)
+
+    def _all_features_cross(self, roster_ctx, context_summary, team_roster_pos, team_slot_mask,
+                            team_pos_matrix, team_synergy, env_tokens, env_mask):
+        return self._predict(roster_ctx, context_summary, team_roster_pos, team_slot_mask,
+                             team_pos_matrix=team_pos_matrix, team_synergy=team_synergy,
+                             env_tokens=env_tokens, env_mask=env_mask)
+
 
 class TwoTowerEnsemble(nn.Module):
     """Each member keeps its own latent space. Only affinities and decoded predictions are averaged."""
@@ -391,27 +497,35 @@ class TwoTowerEnsemble(nn.Module):
 
     @torch.no_grad()
     def encode_context(self, batch: Mapping[str, Any]) -> dict[str, Any]:
-        members, affinities = [], []
+        members, affinities, values = [], [], []
         for model in self.models:
-            roster, affinity, summary = model.encode_context(batch)
-            members.append((roster, summary))
+            roster, affinity, summary, *optional = model.encode_context(batch)
+            members.append((roster, summary, *optional))
+            if optional and "state_value" in optional[0]:
+                values.append(optional[0]["state_value"])
             affinities.append(affinity)
-        return {"members": members, "unit_affinity": torch.stack(affinities).mean(0)}
+        cache = {"members": members, "unit_affinity": torch.stack(affinities).mean(0)}
+        if values:
+            cache["state_value"] = torch.stack(values).mean(0)
+        return cache
 
     @torch.no_grad()
     def score_teams(self, cache, batch, context_indices: Tensor | None = None) -> dict[str, Tensor]:
         """Broadcast a single cached context, or select a context per team by index."""
         size = batch["team_roster_pos"].shape[0]
         probs, damages, variances, times = [], [], [], []
-        for model, (roster, summary) in zip(self.models, cache["members"]):
+        def select(tensor):
             if context_indices is not None:
-                roster = roster.index_select(0, context_indices)
-                summary = summary.index_select(0, context_indices)
-            elif roster.shape[0] == 1:
-                roster, summary = roster.expand(size, -1, -1), summary.expand(size, -1)
-            elif roster.shape[0] != size:
+                return tensor.index_select(0, context_indices)
+            if tensor.shape[0] == 1:
+                return tensor.expand(size, *tensor.shape[1:])
+            if tensor.shape[0] != size:
                 raise ValueError("supply context_indices when candidate and context batches differ")
-            logits, mean_logit, log_std, time = model.score_team(roster, summary, batch)
+            return tensor
+
+        for model, (roster, summary, *optional) in zip(self.models, cache["members"]):
+            extras = {k: select(v) for context_extras in optional for k, v in context_extras.items()}
+            logits, mean_logit, log_std, time, *_ = model.score_team(select(roster), select(summary), batch, **extras)
             probs.append(model.calibrated_probs(logits))
             damages.append(mean_logit.sigmoid())
             variances.append((2 * log_std).exp())
@@ -426,6 +540,7 @@ class TwoTowerEnsemble(nn.Module):
             "damage_mean": damages.mean(0), "damage_mean_std": damage_var.sqrt(),
             "damage_std": (torch.stack(variances).mean(0) + damage_var).sqrt(),
             "win_rem_time": times.mean(0), "win_rem_time_std": times.std(0, unbiased=False),
+            **({"state_value": select(cache["state_value"])} if "state_value" in cache else {}),
         }
 
     def forward(self, batch):
@@ -586,5 +701,6 @@ class SingleTeamPriorityRanker:
         ranked = sorted(pool.values(), key=self.priority, reverse=True)
         packing = self.pack_teams(ranked)
         return {"ranked_teams": ranked[:top_k], "packing": packing, "evaluated_count": len(pool),
+                **({"state_value": cache["state_value"].item()} if "state_value" in cache else {}),
                 "joint_win_probability": 1 - math.prod(1 - t["lcb_win"] for t in packing),
                 "total_damage": sum(t["damage_mean"] for t in packing)}

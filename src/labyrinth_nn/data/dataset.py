@@ -292,9 +292,9 @@ class BattleDataset:
 _INT_FIELDS = {"quest_idx", "area_idx", "difficulty_idx", "enemy_ids", "relic_ids",
                "roster_unit_ids", "team_roster_pos"}
 _BOOL_FIELDS = {"enemy_mask", "relic_mask", "roster_mask", "team_slot_mask",
-                "has_outcome_target", "has_win_target"}
+                "has_outcome_target", "has_win_target", "has_state_value_target", "has_damage_target"}
 _FLOAT_FIELDS = {"roster_unit_feats", "enemy_feats", "global_feats", "team_pos_matrix",
-                 "team_synergy", "outcome_probs_target", "mean_damage_ratio", "mean_win_rem_time"}
+                 "team_synergy", "outcome_probs_target", "mean_damage_ratio", "mean_win_rem_time", "state_value_target"}
 
 
 def collate_battle_batch(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
@@ -302,7 +302,15 @@ def collate_battle_batch(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
     torch = _torch()
     if not rows:
         raise ValueError("cannot collate an empty battle batch")
-    batch = {name: [row[name] for row in rows] for name in rows[0]}
+    optional = {"state_value_target", "has_state_value_target", "has_damage_target", "has_outcome_target"}
+    batch = {name: [row[name] for row in rows] for name in rows[0] if name not in optional}
+    for flag in ("has_damage_target", "has_outcome_target"):
+        if any(flag in row for row in rows):
+            batch[flag] = [row.get(flag, True) for row in rows]
+    if any("state_value_target" in row or "has_state_value_target" in row for row in rows):
+        batch["state_value_target"] = [row.get("state_value_target", 0.0) for row in rows]
+        batch["has_state_value_target"] = [
+            row.get("has_state_value_target", "state_value_target" in row) for row in rows]
     for fields, dtype in ((_INT_FIELDS, torch.long), (_BOOL_FIELDS, torch.bool),
                           (_FLOAT_FIELDS, torch.float32)):
         for name in fields & batch.keys():

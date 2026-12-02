@@ -118,9 +118,14 @@ def _compare(label, expected, actual):
     for name, value in expected.items():
         reference = value.detach().cpu().numpy()
         result = actual[name]
-        if result.shape != reference.shape or not (np.isfinite(reference).all() and np.isfinite(result).all()):
-            raise ValueError(f"{label}/{name}: inconsistent shapes or non-finite output")
-        diff = float(np.max(np.abs(result - reference)))
+        if reference.dtype == np.bool_:
+            if result.dtype != np.bool_ or result.shape != reference.shape:
+                raise ValueError(f"{label}/{name}: inconsistent bool dtype or shape")
+            diff = float(np.max(result != reference))
+        else:
+            if result.shape != reference.shape or not (np.isfinite(reference).all() and np.isfinite(result).all()):
+                raise ValueError(f"{label}/{name}: inconsistent shapes or non-finite output")
+            diff = float(np.max(np.abs(result - reference)))
         if diff >= TOLERANCE:
             raise ValueError(f"{label}/{name}: max_abs_diff={diff:.9g} (limit {TOLERANCE})")
         differences[name] = diff
@@ -133,10 +138,12 @@ def export_onnx(model: TwoTowerBattleCritic | str | Path, catalog: FeatureCatalo
     if not isinstance(catalog, FeatureCatalog):
         catalog = FeatureCatalog.load(catalog)
     catalog_hash = catalog.catalog_sha256 or catalog.compute_sha256()
+    bucket_calibration = None
     if isinstance(model, (str, Path)):
         checkpoint = torch.load(model, map_location="cpu", weights_only=True)
         if checkpoint.get("catalog_sha256", catalog_hash) != catalog_hash:
             raise ValueError("checkpoint and export catalog hashes differ")
+        bucket_calibration = checkpoint.get("bucket_calibration")
         model = TwoTowerBattleCritic(CriticConfig.from_dict(checkpoint["config"], catalog))
         model.load_state_dict(checkpoint["model"])
         del checkpoint
@@ -144,6 +151,7 @@ def export_onnx(model: TwoTowerBattleCritic | str | Path, catalog: FeatureCatalo
         CriticConfig.from_dict(model.config.to_dict(), catalog)
         model = copy.deepcopy(model)
     model = model.cpu().float().eval()
+    is_v2 = bool(model.config.use_cross_rerank or model.config.use_state_value_head)
     a, b = TowerAOnnxWrapper(model).eval(), TowerBOnnxWrapper(model).eval()
     cases = _golden_cases(catalog, model.config)
     root = Path(out_dir)
@@ -186,7 +194,12 @@ def export_onnx(model: TwoTowerBattleCritic | str | Path, catalog: FeatureCatalo
                 "relic_max_len", "roster_max_len", "max_areas", "max_difficulties")
         dimensions = {k: config[k] for k in dims}
         dimensions.update(team_slots=5, enemy_slots=5, num_outcome_classes=NUM_OUTCOME_CLASSES)
-        manifest = {"format": "limingjie_twotower_onnx_v1", "ablation_mode": config["ablation_mode"],
+        if is_v2:
+            dimensions["n_relic_queries"] = config["n_relic_queries"]
+        if model.config.use_cross_rerank:
+            dimensions["env_slots"] = 5 + config["relic_max_len"]
+        manifest = {"format": "limingjie_twotower_onnx_v2" if is_v2 else "limingjie_twotower_onnx_v1",
+                    "ablation_mode": config["ablation_mode"],
                     "catalog_sha256": catalog_hash, "opset_version": 17, "files": files,
                     "dimensions": dimensions, "outcome_names": list(OUTCOME_NAMES),
                     "config": config, "validation": validation}
@@ -199,6 +212,8 @@ def export_onnx(model: TwoTowerBattleCritic | str | Path, catalog: FeatureCatalo
                              "outputs": [{"name": node.name, "dtype": node.type, "shape": node.shape}
                                          for node in session.get_outputs()]}
         manifest["tower_b"]["temperature"] = model.log_temperature.clamp(-4.0, 4.0).exp().item()
+        if bucket_calibration is not None:
+            manifest["tower_b"]["bucket_calibration"] = bucket_calibration
         (stage / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2, allow_nan=False),
                                              encoding="utf-8")
         for name in (*files, "manifest.json"):
