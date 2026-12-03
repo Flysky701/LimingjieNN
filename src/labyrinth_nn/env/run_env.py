@@ -11,7 +11,7 @@ import sqlite3
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import closing
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from functools import cache
 from math import fsum, inf
 from pathlib import Path
@@ -59,12 +59,17 @@ class NodeReplayData:
     exam: BattleExam | None = None
 
 
+def _dataclass_kwargs(cls, raw):
+    init_fields = {f.name for f in fields(cls) if f.init}
+    return {key: value for key, value in raw.items() if key in init_fields}
+
+
 def _item(raw):
-    return ShopItem(raw) if isinstance(raw, str) else ShopItem(**raw)
+    return ShopItem(raw) if isinstance(raw, str) else ShopItem(**_dataclass_kwargs(ShopItem, raw))
 
 
 def _node_data(raw):
-    data = dict(raw)
+    data = _dataclass_kwargs(NodeReplayData, raw)
     for name in ("role_choices", "relic_choices", "event_rolls"):
         if name in data:
             data[name] = tuple(data[name])
@@ -74,7 +79,7 @@ def _node_data(raw):
         data["battle_results"] = tuple(BattleObservation(r["outcome_class"], r.get("elapsed_sec"))
                                        for r in data["battle_results"])
     if data.get("exam") is not None:
-        data["exam"] = BattleExam(**data["exam"])
+        data["exam"] = BattleExam(**_dataclass_kwargs(BattleExam, data["exam"]))
     return NodeReplayData(**data)
 
 
@@ -110,18 +115,22 @@ class MapReplayEpisode:
             last = r.get("IsAreaLastPoint", r.get("isAreaLastPoint", r.get("is_area_last_point", False)))
             nodes.append(MapNode(int(ident), int(r["area"]), int(r["column"]), int(r["row"]), int(kind),
                                  quest if quest > 0 else None, tuple(map(int, edges)), last in (True, "true", "1")))
-        initial = dict(data.get("initial_state", {}))
-        initial["remaining_battles"] = tuple(BattleExam(**e) for e in initial.get("remaining_battles", ()))
-        counts = dict(data["initial_counts"]) if data.get("initial_counts") is not None else None
+        initial = _dataclass_kwargs(PlanningState, data.get("initial_state", {}))
+        initial["remaining_battles"] = tuple(BattleExam(**_dataclass_kwargs(BattleExam, e))
+                                             for e in initial.get("remaining_battles", ()))
+        counts = data.get("initial_counts")
+        if counts is not None:
+            counts = _dataclass_kwargs(ScoreCounts, counts)
         if counts and isinstance(counts.get("blocks_cleared"), dict):
             counts["blocks_cleared"] = {int(k): v for k, v in counts["blocks_cleared"].items()}
         specs = {}
         for key, value in data.get("outcome_specs", {}).items():
-            spec = dict(value)
+            spec = _dataclass_kwargs(NodeOutcomeSpec, value)
             if isinstance(spec.get("direct_pts_buckets"), dict):
                 spec["direct_pts_buckets"] = {int(k): p for k, p in spec["direct_pts_buckets"].items()}
             specs[int(key)] = NodeOutcomeSpec(**spec)
-        events = {int(k): tuple(EventOption(o["choice_id"], tuple(EventBranch(**b) for b in o["branches"]),
+        events = {int(k): tuple(EventOption(o["choice_id"],
+                                            tuple(EventBranch(**_dataclass_kwargs(EventBranch, b)) for b in o["branches"]),
                                             o.get("condition_value", 0), o.get("time_sec", 0.0)) for o in opts)
                   for k, opts in data.get("event_tree", {}).items()}
         kwargs = dict(nodes=tuple(nodes), episode_id=str(data.get("episode_id", data.get("enter_id", data.get("enterId", "")))),
@@ -243,8 +252,7 @@ class ReplayContext:
     def inventory_horizon(self, state, suffix):
         exams = tuple(self.exam(n, state) for n in suffix if any(battle_flags(
             n, self.episode.outcome_specs.get(n.block_id, self.defaults[n.block_id]))))
-        last_area = max(n.area for n in self.graph.nodes.values())
-        flags = tuple(n.area != last_area and self.data(n).refresh_available for n in suffix if n.block_type == BlockType.SHOP)
+        flags = tuple(self.data(n).refresh_available for n in suffix if n.block_type == BlockType.SHOP)
         return replace(state, remaining_battles=exams, remaining_shops=len(flags), future_refresh_available=flags)
 
 
@@ -282,7 +290,6 @@ class PathBReplayPolicy:
             raw = spec.direct_pts_buckets
             gain = raw if isinstance(raw, int) else fsum(k * p for k, p in raw.items())
             forecast[i] = spec.win_prob * (gain + (forecast[child] if child is not None else 0))
-        last_area = max(n.area for n in ctx.graph.nodes.values())
 
         @cache
         def horizon(i):
@@ -291,7 +298,7 @@ class PathBReplayPolicy:
         @cache
         def checkout(i, wallet, remainder):
             s = horizon(i)
-            allow = ctx.graph.nodes[i].area != last_area and ctx.data(ctx.graph.nodes[i]).refresh_available
+            allow = ctx.data(ctx.graph.nodes[i]).refresh_available
             pmf = shop_visit_distribution(wallet, 1 + s.remaining_shops, ctx.settings, s.difficulty,
                                           discount_model=s.discount, shelf_model=ctx.episode.shelf_model,
                                           max_refreshes=ctx.episode.max_refreshes, refresh_available=allow,
@@ -440,7 +447,7 @@ def _wallet_shelf(shelf, state):
 
 def _shop(ctx, policy, node, state, rng):
     data = ctx.data(node)
-    allow = data.refresh_available and node.area != max(n.area for n in ctx.graph.nodes.values())
+    allow = data.refresh_available
     count = 0
     while True:
         if count < len(data.shop_shelves):

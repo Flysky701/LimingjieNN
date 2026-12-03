@@ -192,17 +192,28 @@ class ShopTests(unittest.TestCase):
         items = (ShopItem("RELIC_3STAR"), random, self.cheap)
         opts = dict(discount_model=self.discount, shelf_model=self.shelf)
         self.assertEqual(clearance_ladder(items, 1950, discount_model=self.discount), (self.cheap, random))
-        for dark in (dict(is_final_area=True), dict(refresh_available=False)):
-            plan = plan_shop_visit(items, 1950, **opts, **dark)
-            self.assertEqual((plan.purchases, plan.gold_remaining, plan.should_refresh), ((self.cheap, random), 0, False))
+        plan = plan_shop_visit(items, 1950, **opts, refresh_available=False)
+        self.assertEqual((plan.purchases, plan.gold_remaining, plan.should_refresh), ((self.cheap, random), 0, False))
         # The best feasible subset can differ from a greedy ratio ordering.
         premium = ShopItem("RELIC_2STAR", extra_battle_pts=310)
         plan = plan_shop_visit([premium, self.cheap, self.cheap], 2340, **opts, is_final_area=True)
         self.assertEqual(plan.purchases, (self.cheap, self.cheap))
         self.assertEqual(plan.expected_pts, 800)
-        # The second, also dark, shop cannot use a refresh to make up for skipping this shelf.
-        plan = plan_shop_visit([self.cheap], 2640, **opts, is_final_area=True, remaining_shops=2)
+        plan = plan_shop_visit([self.cheap], 2640, **opts, is_final_area=True, remaining_shops=2,
+                               refresh_available=False, future_refresh_available=(False,))
         self.assertEqual((plan.purchases, plan.expected_pts), ((self.cheap,), 800))
+
+    def test_final_area_shop_uses_current_and_future_refresh_flags(self):
+        shelf_model = ShopShelfModel.from_observations([[], [self.cheap]])
+        opts = dict(discount_model=self.discount, shelf_model=shelf_model, max_refreshes=1, is_final_area=True)
+        plan = plan_shop_visit([], 1470, **opts, refresh_available=True)
+        self.assertEqual((plan.should_refresh, plan.refresh_cost, plan.expected_pts), (True, 300, 200))
+        plan = plan_shop_visit([], 1470, **opts, refresh_available=False)
+        self.assertEqual((plan.should_refresh, plan.refresh_cost, plan.expected_pts), (False, 0, 0))
+        for available, points in ((True, 300), (False, 200)):
+            plan = plan_shop_visit([], 1470, **opts, refresh_available=False, remaining_shops=2,
+                                   future_refresh_available=(available,))
+            self.assertEqual(plan.expected_pts, points)
 
     def test_increasing_fees_visible_then_empirical(self):
         opts = dict(discount_model=self.discount, shelf_model=self.shelf, max_refreshes=2)
@@ -241,7 +252,7 @@ class ShopTests(unittest.TestCase):
         self.assertEqual(gold_to_pts_curve(3000, 3, shelf_model=model, owned_unit_ids={77}), 0)
         fractional = replace(SS, unit_pts=1, score_rates={5: 125})
         shelf = (ShopItem("RANDOM_IMPRINT"),) * 4
-        self.assertEqual(plan_shop_visit(shelf, 3600, fractional, is_final_area=True).expected_pts, 5)
+        self.assertEqual(plan_shop_visit(shelf, 3600, fractional, refresh_available=False).expected_pts, 5)
 
 
 class MarginalTests(unittest.TestCase):
@@ -387,6 +398,68 @@ class ReplayTests(unittest.TestCase):
         outcome = run_episode(episode, PathBReplayPolicy())
         self.assertEqual((outcome.visited_blocks, outcome.elapsed_sec, outcome.final_score), ((1, 3), 8, 3400))
 
+    def test_extended_desktop_replay_json_ignores_unknown_fields(self):
+        run = dict(seed=13, result=0, outcome_class=0, battle_frames=420, limit_time=90, elapsed_sec=7,
+                   rem_time_ratio=.9, total_damage=50, damage_ratio=1, enemy_final_hps=[0],
+                   time_source="game", damage_observed=True, revive_triggered=False, real_elapsed_sec=9,
+                   game_remaining_sec=83, team_index=0)
+        sample = dict(sample_id="v", round_id="r", source="live", quest_id="91", canonical_wave_sig="w",
+                      bucket="EX", area=5, difficulty=5, guild_id="3", team_unit_ids=["7"], owned_unit_ids=[7],
+                      owned_unit_count=1, owned_role_counts=[0]*8, owned_talent_counts=[0]*5, relic_ids=[44],
+                      mark_stacks=[0]*5, alpha_rupee=1500, outcome_counts=[1, 0, 0], mean_damage_ratio=1,
+                      team_index=0, runs=[run])
+        payload = dict(
+            guild_id=3, initial_characters=[99], initial_relics=[99], initial_gold=999,
+            ledger_entries=[], end_reason="clear", settled_score=1600,
+            data=dict(enterId=42, allNodes=[dict(blockId=1, blockType=int(B.EX_BATTLE), area=5, column=1, row=0,
+                                               questId=91, isAreaLastPoint=True)]),
+            initial_state=dict(difficulty=5, gold=1500, owned_unit_ids=[7], relic_ids=[44], guild_id=3,
+                               enhance_node_ids=[21], remaining_battles=[dict(quest_id=91, weight_pts=2200)]),
+            initial_counts=dict(blocks_cleared={"4": 2}, units=1, relics=1, settled_score=800),
+            node_data={"1": dict(gold_delta=50, refresh_available=False, team_index=0,
+                                 battle_results=[dict(outcome_class=0, elapsed_sec=7, time_source="game")])},
+            battle_samples=[sample],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "replay.json"
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            episode = MapReplayEpisode.from_json(path)
+        self.assertEqual(episode.episode_id, "42")
+        self.assertEqual(episode.nodes, (node(1, B.EX_BATTLE, area=5, quest=91, last=True),))
+        self.assertEqual(episode.initial_state, PlanningState(gold=1500, owned_unit_ids={7}, relic_ids=(44,),
+                                                             remaining_battles=(BattleExam(91, 2200),)))
+        self.assertEqual(episode.initial_counts, ScoreCounts(blocks_cleared={4: 2}, units=1, relics=1))
+        self.assertEqual(episode.node_data, {1: NodeReplayData(refresh_available=False, gold_delta=50,
+                                                              battle_results=(BattleObservation(0, 7),))})
+        parsed, = episode.battle_samples
+        self.assertEqual((parsed.quest_id, parsed.guild_id, parsed.team_unit_ids, parsed.outcome_counts),
+                         (91, 3, [7], [1, 0, 0]))
+        self.assertEqual(parsed.runs, [SingleRunResult(13, 0, 0, 420, 90, 7, .9, 50, 1, [0])])
+
+    def test_older_minimal_replay_json_uses_defaults(self):
+        payload = {"data": {"enter_id": 7, "map_list": [
+            {"block_id": 1, "block_type": int(B.START), "area": 1, "column": 1, "row": 0},
+        ]}}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "replay.json"
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            episode = MapReplayEpisode.from_json(path)
+        self.assertEqual(episode, MapReplayEpisode((node(1),), episode_id="7"))
+
+    def test_final_area_shop_refresh_counts_in_route_and_replay(self):
+        item = ShopItem("RELIC_1STAR", relic_id=44)
+        shop_data = NodeReplayData(shop_shelves=((), (item,)), refresh_available=True)
+        episode = MapReplayEpisode((node(1, B.SHOP, area=5),), initial_state=PlanningState(gold=1650),
+                                   node_data={1: shop_data}, max_refreshes=1,
+                                   shelf_model=ShopShelfModel.from_observations([[], [item]]))
+        # The target requires one relic. A refresh raises the forecast from 1/2 to 3/4.
+        policy = PathBReplayPolicy(target_score=1600, lambda_rate=.6)
+        result = run_episode(episode, policy)
+        self.assertEqual((result.status, result.shop_refreshes, result.final_score), ("clear", 1, 1600))
+        self.assertEqual((result.state.gold, result.state.relic_ids), (0, (44,)))
+        closed = replace(episode, node_data={1: replace(shop_data, refresh_available=False)})
+        self.assertEqual(run_episode(closed, policy).status, "opening_reroll")
+
     def test_desktop_database_loads_uncheckpointed_wal_rows(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "desktop.db"
@@ -445,7 +518,7 @@ class ReplayTests(unittest.TestCase):
                           "3": dict(shop_shelves=[[], [dict(kind="RELIC_1STAR", relic_id=44)]]),
                           "4": dict(event_id=1316, event_rolls=[0, 0, 0]),
                           "5": dict(role_choices=[8, 9, 10]),
-                          "6": dict(shop_shelves=[[dict(kind="RANDOM_IMPRINT", unit_id=25)]]),
+                          "6": dict(shop_shelves=[[dict(kind="RANDOM_IMPRINT", unit_id=25)]], refresh_available=False),
                           "7": dict(battle_results=[dict(outcome_class=0, elapsed_sec=2)])})
         episode = MapReplayEpisode.from_dict(packet)
         result = run_episode(episode, PathBReplayPolicy())

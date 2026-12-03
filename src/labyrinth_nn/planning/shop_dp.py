@@ -252,17 +252,16 @@ def plan_shop_visit(items: Iterable[ShopItem], gold: int, settings: ScoreSetting
                     coin_retention_value_fn: RetentionValue | None = None,
                     owned_unit_ids: Iterable[int] = (), score_remainder: int = 0,
                     future_refresh_available: tuple[bool, ...] = ()) -> ShopPlanResult:
-    """remaining_shops includes this one. All remaining visits in the final area have dark buttons."""
+    """Plan this visit and any later shops. Accept is_final_area for caller compatibility."""
     shelf = tuple(items)
     if min(gold, refresh_count, bought_mask) < 0 or remaining_shops < 1 or bought_mask >= 1 << len(shelf):
         raise ValueError("invalid visible shop state")
     limit = len(settings.shop_refresh_costs) if max_refreshes is None else max_refreshes
-    flags = (False,) * (remaining_shops - 1) if is_final_area else future_refresh_available
-    dp = _solver(settings, difficulty, discount_model, shelf_model, limit, coin_retention_value_fn, flags)
-    allow = refresh_available and not is_final_area
+    dp = _solver(settings, difficulty, discount_model, shelf_model, limit, coin_retention_value_fn,
+                 future_refresh_available)
     owned = frozenset(owned_unit_ids) | {it.unit_id for i, it in enumerate(shelf) if bought_mask & (1 << i)
                                          and it.unit_id is not None and not it.is_relic}
-    args = (shelf, gold, remaining_shops, refresh_count, bought_mask, allow, owned, score_remainder)
+    args = (shelf, gold, remaining_shops, refresh_count, bought_mask, refresh_available, owned, score_remainder)
     value, action = dp.visible(*args)
     expected = fsum(s * p for s, p in dp.visible_pmf(*args))
     indices = []
@@ -271,7 +270,8 @@ def plan_shop_visit(items: Iterable[ShopItem], gold: int, settings: ScoreSetting
         gold -= discount_model.price(shelf[action].base_price)
         bought_mask |= 1 << action
         _, _, owned, score_remainder = dp.acquire(shelf[action], owned, score_remainder)
-        _, action = dp.visible(shelf, gold, remaining_shops, refresh_count, bought_mask, allow, owned, score_remainder)
+        _, action = dp.visible(shelf, gold, remaining_shops, refresh_count, bought_mask, refresh_available,
+                               owned, score_remainder)
     indices.sort(key=lambda i: _efficiency(shelf[i], dp.unit_pts, dp.relic_pts, discount_model))
     return ShopPlanResult(tuple(shelf[i] for i in indices), tuple(indices), gold, action == -2,
                           dp.fees[refresh_count] if action == -2 else 0, expected, value)

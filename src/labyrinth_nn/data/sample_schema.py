@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -99,7 +99,8 @@ class BattleSample:
         runs_raw = raw.get("runs") or []
         if isinstance(runs_raw, str):
             runs_raw = json.loads(runs_raw)
-        runs = [SingleRunResult(**r) for r in runs_raw]
+        run_fields = {f.name for f in fields(SingleRunResult) if f.init}
+        runs = [SingleRunResult(**{k: v for k, v in run.items() if k in run_fields}) for run in runs_raw]
         return cls(
             sample_id=str(raw["sample_id"]),
             round_id=str(raw["round_id"]),
