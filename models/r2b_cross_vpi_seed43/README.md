@@ -154,5 +154,5 @@ MiB 以 1,048,576 字节为单位，表内保留六位小数。
 ## 接入 `LimingjieDesktop` 说明
 
 - 本发布包使用 **`limingjie_twotower_onnx_v2`** 格式：Tower A 新增输出 `env_tokens`、`env_mask`、`state_value`，Tower B 新增输入 `env_tokens`、`env_mask`。
-- `LimingjieDesktop` 需在 `BattleOnnxBundle` 中适配 `limingjie_twotower_onnx_v2` 的输入/输出签名（并将 `state_value` 暴露给上层规划器）后方可加载本包；未升级前请继续使用兼容 `limingjie_twotower_onnx_v1` 的 [`models/s4_m2b_r1_seed43`](../s4_m2b_r1_seed43/README.md)。
+- `LimingjieDesktop` 的 `BattleOnnxBundle` 已原生兼容 `limingjie_twotower_onnx_v1` / `v2` / `v3` 签名，可直接加载本包并将 `state_value` 暴露给上层规划器；当前桌面发行版默认内置更新的 Round 3 v3 发布包 [`models/r3_v3_a128_b128_dist4_s45`](../r3_v3_a128_b128_dist4_s45/README.md)。
 - 仓库架构及桌面交接待办见 [项目 README](../../README.md)，各阶段状态见 [TASK.md](../../TASK.md)。

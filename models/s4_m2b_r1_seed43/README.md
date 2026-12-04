@@ -146,12 +146,12 @@ MiB 以 1,048,576 字节为单位，表内保留六位小数。`catalog_sha256` 
 | `tower_b_64` p95 | 4.06 ms |
 | `full_512` p95 | 53.54 ms |
 
-`LimingjieDesktop` 在 `refactor/event-kernel` / `feat/nn-battle-engine` 使用 ORT Java `1.21.0` 验证加载与推理，`BattleOnnxGoldenTest` 实测 2/2 通过。
+`LimingjieDesktop` 现已统一合入 `main` 并兼容 `v1` / `v2` / `v3`（当前桌面发行版默认内置 Round 3 v3 发布包 [`models/r3_v3_a128_b128_dist4_s45`](../r3_v3_a128_b128_dist4_s45/README.md)）；本 v1 包最初使用 ORT Java `1.21.0` 完成加载与推理验收，`BattleOnnxGoldenTest` 实测 2/2 通过。
 
 ## 接入 LimingjieDesktop
 
 1. 克隆本仓库，将 `LIMINGJIE_NN_BUNDLE` 或 JVM 参数 `-Dlimingjie.nn.bundle=<LimingjieNN>/models/s4_m2b_r1_seed43` 指向发布目录。`BattleOnnxBundle.catalogPath` 自动发现包内的 `feature_pack.json`，无需另设 `limingjie.nn.catalog`。
-2. 在桌面端选择「设置 → 运行环境 → 迷宫战斗价值估计 → 使用本地 ONNX 模型（下局生效）」。未启用或哈希、版本不匹配时，自动回退规则评分。
+2. 在桌面端进入「策略 → 迷宫战斗价值估计」，开启「使用本地 ONNX 战斗选队模型」（可在此设置自定义模型目录并点击「校验并重载」）。未启用或哈希、版本不匹配时，自动回退规则评分。
 3. 在 `LimingjieDesktop` 的 `desktop/` 目录复跑黄金对齐测试（将 `<LimingjieNN>` 替换为实际克隆位置）：
 
 ```powershell

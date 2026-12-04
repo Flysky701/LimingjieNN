@@ -131,4 +131,4 @@ MiB 以 1,048,576 字节为单位。两座 ONNX 塔合计 **9,957,161 字节**�
 ## 数值验收与桌面接入
 
 - 本地用 ONNX Runtime 1.32.0 的 CPU 执行后端串联双塔，对 7 个单样本以及由这 7 个样本组成的批量输入逐项比较。实测全局 `max_abs_diff = 7.62939453125e-06 < 1e-4`，布尔输出 `env_mask` 完全一致。已验收发布文件中的历史键名 `batch_6` 对应批量大小 7，实际批大小由 `validation.batch_sizes` 给出。
-- `LimingjieDesktop` 接入时需要支持 v3 签名与 schema v2 特征目录。每个上下文运行一次 Tower A，再将 `roster_ctx`、`context_summary`、`env_tokens`、`env_mask` 传给 Tower B 评分各候选队伍。仓库架构与发布基线见 [项目 README](../../README.md) 和 [TASK.md](../../TASK.md)。
+- `LimingjieDesktop` 的 `BattleOnnxBundle` 已完成 v3 签名与 schema v2 特征目录适配，并默认随 Windows 便携包内置本发布包（打包时逐文件校验 SHA-256）。运行时每个上下文执行一次 Tower A，再将 `roster_ctx`、`context_summary`、`env_tokens`、`env_mask` 传给 Tower B 评分各候选队伍。仓库架构与发布基线见 [项目 README](../../README.md) 和 [TASK.md](../../TASK.md)。

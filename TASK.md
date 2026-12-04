@@ -4,7 +4,7 @@
 
 > 执行脚本与 Cell 入口以 [notebooks/colab_labyrinth_pipeline.ipynb](notebooks/colab_labyrinth_pipeline.ipynb)、[scripts/colab_setup_simulator.sh](scripts/colab_setup_simulator.sh) 及 `configs/*.json` 为准；执行规则见 [自动监督规则](docs/AGENT_SUPERVISION_RULES.md)。
 >
-> **跨仓定位**：双仓统一里程碑（分支收口、视觉方案冗余审查、模型内置分发及 Path B 客户端落地）以 `LimingjieDesktop/docs/ROADMAP.md` 为唯一权威源。
+> **跨仓定位**：桌面端模块边界、已知限制与实机验证清单维护在 [LimingjieDesktop/docs/KNOWN_LIMITATIONS.md](https://github.com/Flysky701/LimingjieDesktop/blob/main/docs/KNOWN_LIMITATIONS.md) 与 [LimingjieDesktop/docs/DEVELOPMENT.md](https://github.com/Flysky701/LimingjieDesktop/blob/main/docs/DEVELOPMENT.md)。
 
 ---
 
@@ -50,7 +50,7 @@
 - **云端复现与续跑**：按 [notebooks/colab_labyrinth_pipeline.ipynb](notebooks/colab_labyrinth_pipeline.ipynb) Cell 顺序执行；环境依赖与参数口径见 `scripts/` 与 `configs/*.json`。
 - **Phase 5 回放入口**：
   ```bash
-  PYTHONPATH=src python -c "from pathlib import Path; from labyrinth_nn.catalog.schema import FeatureCatalog; from labyrinth_nn.env.run_env import PathBReplayPolicy, compare_policies, load_replays; c=FeatureCatalog.load(Path('models/s4_m2b_r1_seed43/feature_pack.json')); print(compare_policies(load_replays(Path('replays.jsonl')), path_b=PathBReplayPolicy(target_score=53000), settings=c.score_settings, catalog=c, repeats=5))"
+  PYTHONPATH=src python -c "from pathlib import Path; from labyrinth_nn.catalog.schema import FeatureCatalog; from labyrinth_nn.env.run_env import PathBReplayPolicy, compare_policies, load_replays; c=FeatureCatalog.load(Path('models/r3_v3_a128_b128_dist4_s45/feature_pack.json')); print(compare_policies(load_replays(Path('replays.jsonl')), path_b=PathBReplayPolicy(target_score=53000), settings=c.score_settings, catalog=c, repeats=5))"
   ```
 - **立即停止并告警条件**：① `probe_simulator` 失败或服务反复退出；② 训练出现非有限 loss/NLL 或 `--auto-resume` 无法推进；③ `m2b` 核心切片明显劣于 `m0`；④ ONNX `max_abs_diff >= 1e-4` 或双塔体积 `>= 10,000,000` 字节。
 - **Git 仓库卫生**：仅 `models/<release_id>/` 允许入库验收后的轻量化发布包；`*.db`、`*.jsonl`、`*.parquet`、`*.pt`、`*.pth` 及未验收临时 `*.onnx` 严禁入库。
