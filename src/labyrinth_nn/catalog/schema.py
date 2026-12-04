@@ -21,6 +21,19 @@ UNIT_MECH_FLAG_NAMES: tuple[str, ...] = (
     "aoe_dmg",
 )
 
+# Additional objective DB combat-mechanism flags for catalog schema_version=2.
+UNIT_MECH_V2_FLAG_NAMES: tuple[str, ...] = (
+    "pdef_down",
+    "mdef_down",
+    "action_speed_buff",
+    "atk_buff_ally",
+    "magic_buff_ally",
+    "crit_buff_ally",
+    "dmg_taken_up",
+    "tp_battery_ally",
+    "opening_accel",
+)
+
 # Clean objective panel + form + atomic mechanism features (no hand-crafted subjective scores).
 UNIT_STATIC_FEAT_NAMES: tuple[str, ...] = (
     "search_area_width_norm",
@@ -43,6 +56,24 @@ UNIT_STATIC_FEAT_NAMES: tuple[str, ...] = (
     *UNIT_MECH_FLAG_NAMES,
 )
 
+UNIT_STATIC_FEAT_NAMES_V2: tuple[str, ...] = (
+    *UNIT_STATIC_FEAT_NAMES,
+    "talent_1",
+    "talent_2",
+    "talent_3",
+    "talent_4",
+    "talent_5",
+    "role_1",
+    "role_2",
+    "role_3",
+    "role_4",
+    "role_5",
+    "role_6",
+    "role_7",
+    "role_8",
+    *UNIT_MECH_V2_FLAG_NAMES,
+)
+
 ENEMY_STATIC_FEAT_NAMES: tuple[str, ...] = (
     "level_norm",
     "log_hp_z",
@@ -55,6 +86,40 @@ ENEMY_STATIC_FEAT_NAMES: tuple[str, ...] = (
     "is_boss_unit",
     "has_dot_resist",
     "has_cc_resist",
+)
+
+ENEMY_STATIC_FEAT_NAMES_V2: tuple[str, ...] = (
+    *ENEMY_STATIC_FEAT_NAMES,
+    "pdef_minus_mdef_log",
+    "log_virtual_hp_z",
+    "pdef_share",
+)
+
+RELIC_STATIC_FEAT_NAMES_V2: tuple[str, ...] = (
+    "rarity_norm",
+    "mark_1",
+    "mark_2",
+    "mark_3",
+    "mark_4",
+    "mark_5",
+    "mark_count_norm",
+    "gold_scaling",
+    "owned_unit_scaling",
+    "front_pdef_to_atk_norm",
+    "front_mdef_to_atk_norm",
+    "element_bonus_amp",
+    "is_revive",
+    "is_shop_discount",
+    "eff_hp_or_def_up",
+    "eff_atk_or_dmg_up",
+    "eff_crit_up",
+    "eff_tp_up",
+    "eff_action_speed_up",
+    "eff_def_shred_or_debuff",
+    "eff_dot_or_cc",
+    "eff_heal_or_lifesteal",
+    "eff_barrier_or_shield",
+    "eff_buff_amp",
 )
 
 GLOBAL_FEAT_NAMES: tuple[str, ...] = (
@@ -207,6 +272,7 @@ class RelicEntry:
     is_revive: bool = False
     is_shop_discount: bool = False
     shop_discount_rate: float = 0.0
+    static_feats: list[float] = field(default_factory=list)
 
 
 @dataclass
@@ -264,6 +330,7 @@ class FeatureCatalog:
     enemy_feat_names: list[str] = field(default_factory=lambda: list(ENEMY_STATIC_FEAT_NAMES))
     global_feat_names: list[str] = field(default_factory=lambda: list(GLOBAL_FEAT_NAMES))
     team_synergy_feat_names: list[str] = field(default_factory=lambda: list(TEAM_SYNERGY_FEAT_NAMES))
+    relic_feat_names: list[str] = field(default_factory=list)
 
     def sorted_unit_ids(self) -> list[int]:
         return sorted(self.units.keys())
@@ -298,6 +365,13 @@ class FeatureCatalog:
         return stacks
 
     def to_dict(self, include_hash: bool = True) -> dict[str, Any]:
+        is_v1 = self.schema_version <= 1 and not self.relic_feat_names
+        relics_dict = {}
+        for k, v in sorted(self.relics.items()):
+            row = asdict(v)
+            if is_v1:
+                row.pop("static_feats", None)
+            relics_dict[str(k)] = row
         payload = {
             "schema_version": self.schema_version,
             "db_version": self.db_version,
@@ -308,7 +382,7 @@ class FeatureCatalog:
             "units": {str(k): asdict(v) for k, v in sorted(self.units.items())},
             "enemies": {str(k): asdict(v) for k, v in sorted(self.enemies.items())},
             "quests": {str(k): asdict(v) for k, v in sorted(self.quests.items())},
-            "relics": {str(k): asdict(v) for k, v in sorted(self.relics.items())},
+            "relics": relics_dict,
             "guilds": {str(k): asdict(v) for k, v in sorted(self.guilds.items())},
             "score_settings": {
                 "area_clear_pts": {str(k): v for k, v in sorted(self.score_settings.area_clear_pts.items())},
@@ -331,6 +405,8 @@ class FeatureCatalog:
             "global_feat_names": list(self.global_feat_names),
             "team_synergy_feat_names": list(self.team_synergy_feat_names),
         }
+        if not is_v1:
+            payload["relic_feat_names"] = list(self.relic_feat_names)
         return payload
 
     def compute_sha256(self) -> str:
@@ -384,6 +460,7 @@ class FeatureCatalog:
             enemy_feat_names=list(raw.get("enemy_feat_names", ENEMY_STATIC_FEAT_NAMES)),
             global_feat_names=list(raw.get("global_feat_names", GLOBAL_FEAT_NAMES)),
             team_synergy_feat_names=list(raw.get("team_synergy_feat_names", TEAM_SYNERGY_FEAT_NAMES)),
+            relic_feat_names=list(raw.get("relic_feat_names", ())),
         )
 
     @classmethod

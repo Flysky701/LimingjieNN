@@ -1,0 +1,655 @@
+{
+  "format": "limingjie_twotower_onnx_v3",
+  "ablation_mode": "r3_diag_v3_loss",
+  "catalog_sha256": "57a47ae47bde9517cc6112ee35592f66060bd919e6dff00c95cb6ef2341bbf85",
+  "opset_version": 17,
+  "files": {
+    "tower_a.onnx": "59855f37f402a69967c5f158f3033720c10ce9c6da64025280db87db610ed078",
+    "tower_b.onnx": "a8d457ee5d50b7e1f5604f2a3b5fb4f57d905ef01bf3ce0ea1812fb60829a316",
+    "golden_io.json": "89f9a04e25dc772d22018e726aa0c068cae12c74c747a82248446f9522d2fb48"
+  },
+  "dimensions": {
+    "num_units": 309,
+    "num_enemies": 1172,
+    "num_quests": 290,
+    "num_relics": 102,
+    "unit_feat_dim": 49,
+    "enemy_feat_dim": 14,
+    "global_feat_dim": 41,
+    "team_synergy_dim": 17,
+    "team_pos_channels": 3,
+    "d_model": 128,
+    "n_heads": 4,
+    "relic_max_len": 32,
+    "roster_max_len": 64,
+    "max_areas": 16,
+    "max_difficulties": 10,
+    "team_slots": 5,
+    "enemy_slots": 5,
+    "num_outcome_classes": 3,
+    "n_relic_queries": 8,
+    "env_slots": 37,
+    "d_team": 128,
+    "n_team_heads": 4,
+    "relic_feat_dim": 24,
+    "catalog_schema_version": 2,
+    "num_normal_clusters": 4
+  },
+  "outcome_names": [
+    "win",
+    "timeout",
+    "wipe"
+  ],
+  "config": {
+    "num_units": 309,
+    "num_enemies": 1172,
+    "num_quests": 290,
+    "num_relics": 102,
+    "unit_feat_dim": 49,
+    "enemy_feat_dim": 14,
+    "global_feat_dim": 41,
+    "team_synergy_dim": 17,
+    "team_pos_channels": 3,
+    "ablation_mode": "r3_diag_v3_loss",
+    "d_model": 128,
+    "n_heads": 4,
+    "n_context_layers": 2,
+    "n_team_layers": 2,
+    "dropout": 0.1,
+    "relic_max_len": 32,
+    "roster_max_len": 64,
+    "max_areas": 16,
+    "max_difficulties": 10,
+    "use_global_feats": true,
+    "use_pos_bias": true,
+    "use_static_feats": true,
+    "unit_id_dropout": 0.15,
+    "relic_id_mask_prob": 0.25,
+    "relic_stack_noise_prob": 0.15,
+    "gold_mask_prob": 0.55,
+    "batch_size": 512,
+    "epochs": 16,
+    "lr": 0.001,
+    "weight_decay": 0.015,
+    "val_ratio": 0.15,
+    "test_ratio": 0.15,
+    "damage_loss_weight": 0.25,
+    "time_loss_weight": 0.5,
+    "affinity_loss_weight": 0.1,
+    "damage_log_std_min": -5.0,
+    "damage_loss_mode": "masked_nll",
+    "grad_clip_norm": 1.0,
+    "lr_schedule": "cosine",
+    "warmup_ratio": 0.05,
+    "min_lr_ratio": 0.02,
+    "ranking_loss_weight": 0.5,
+    "ranking_margin_min_diff": 0.15,
+    "ranking_temperature": 1.0,
+    "use_cross_rerank": true,
+    "use_state_value_head": true,
+    "state_value_loss_weight": 0.25,
+    "n_relic_queries": 8,
+    "d_team": 128,
+    "n_team_heads": 4,
+    "relic_feat_dim": 24,
+    "use_relic_static_feats": true,
+    "use_v3_heads": true,
+    "speed_ranking_loss_weight": 0.8,
+    "speed_ranking_min_diff": 0.04,
+    "expected_income_loss_weight": 0.6,
+    "time_nll_weight": 0.08,
+    "time_log_std_min": -4.0,
+    "speed_affinity_loss_weight": 0.15,
+    "cluster_win_loss_weight": 0.4,
+    "state_value_rem_time_loss_weight": 0.25,
+    "distill_kl_weight": 0.15,
+    "distill_time_weight": 0.15,
+    "distill_epistemic_weight": 0.15,
+    "distill_cluster_weight": 0.15
+  },
+  "validation": {
+    "batch_sizes": [
+      1,
+      7
+    ],
+    "max_abs_diff": 7.62939453125e-06,
+    "tolerance": 0.0001,
+    "max_abs_diff_by_output": {
+      "empty_relics": {
+        "roster_ctx": 2.1457672119140625e-06,
+        "unit_affinity": 5.7220458984375e-06,
+        "context_summary": 8.493661880493164e-07,
+        "env_tokens": 9.5367431640625e-07,
+        "env_mask": 0.0,
+        "state_value": 5.960464477539063e-08,
+        "unit_affinity_speed": 1.1920928955078125e-06,
+        "state_value_rem_time": 0.0,
+        "outcome_probs": 2.7284841053187847e-11,
+        "damage_mean": 5.960464477539063e-08,
+        "damage_std": 0.0,
+        "win_rem_time": 1.1920928955078125e-07,
+        "win_rem_time_std": 0.0,
+        "cluster_win_probs": 5.960464477539063e-08,
+        "p_win_epistemic_std": 2.3283064365386963e-10
+      },
+      "underfull_team": {
+        "roster_ctx": 1.8030405044555664e-06,
+        "unit_affinity": 6.67572021484375e-06,
+        "context_summary": 1.1920928955078125e-06,
+        "env_tokens": 1.1920928955078125e-06,
+        "env_mask": 0.0,
+        "state_value": 0.0,
+        "unit_affinity_speed": 1.430511474609375e-06,
+        "state_value_rem_time": 5.960464477539063e-08,
+        "outcome_probs": 1.862645149230957e-09,
+        "damage_mean": 0.0,
+        "damage_std": 2.9802322387695312e-08,
+        "win_rem_time": 0.0,
+        "win_rem_time_std": 2.9802322387695312e-08,
+        "cluster_win_probs": 5.960464477539063e-08,
+        "p_win_epistemic_std": 1.862645149230957e-08
+      },
+      "tied_search_area_width": {
+        "roster_ctx": 1.430511474609375e-06,
+        "unit_affinity": 7.62939453125e-06,
+        "context_summary": 1.0728836059570312e-06,
+        "env_tokens": 1.0132789611816406e-06,
+        "env_mask": 0.0,
+        "state_value": 0.0,
+        "unit_affinity_speed": 1.9073486328125e-06,
+        "state_value_rem_time": 5.960464477539063e-08,
+        "outcome_probs": 2.9103830456733704e-10,
+        "damage_mean": 0.0,
+        "damage_std": 1.043081283569336e-07,
+        "win_rem_time": 5.960464477539063e-08,
+        "win_rem_time_std": 2.60770320892334e-08,
+        "cluster_win_probs": 1.1920928955078125e-07,
+        "p_win_epistemic_std": 2.3283064365386963e-09
+      },
+      "gold_unknown": {
+        "roster_ctx": 1.9073486328125e-06,
+        "unit_affinity": 5.7220458984375e-06,
+        "context_summary": 1.9073486328125e-06,
+        "env_tokens": 1.0728836059570312e-06,
+        "env_mask": 0.0,
+        "state_value": 0.0,
+        "unit_affinity_speed": 2.1457672119140625e-06,
+        "state_value_rem_time": 5.960464477539063e-08,
+        "outcome_probs": 1.1641532182693481e-10,
+        "damage_mean": 5.960464477539063e-08,
+        "damage_std": 5.960464477539063e-08,
+        "win_rem_time": 1.1920928955078125e-07,
+        "win_rem_time_std": 5.21540641784668e-08,
+        "cluster_win_probs": 5.960464477539063e-08,
+        "p_win_epistemic_std": 2.3283064365386963e-10
+      },
+      "robot_ex": {
+        "roster_ctx": 2.384185791015625e-06,
+        "unit_affinity": 4.76837158203125e-06,
+        "context_summary": 9.5367431640625e-07,
+        "env_tokens": 1.4975666999816895e-06,
+        "env_mask": 0.0,
+        "state_value": 5.960464477539063e-08,
+        "unit_affinity_speed": 2.384185791015625e-06,
+        "state_value_rem_time": 5.960464477539063e-08,
+        "outcome_probs": 0.0,
+        "damage_mean": 5.960464477539063e-08,
+        "damage_std": 2.9802322387695312e-08,
+        "win_rem_time": 0.0,
+        "win_rem_time_std": 1.862645149230957e-08,
+        "cluster_win_probs": 5.960464477539063e-08,
+        "p_win_epistemic_std": 2.3283064365386963e-10
+      },
+      "boss_5f_d5": {
+        "roster_ctx": 2.0265579223632812e-06,
+        "unit_affinity": 4.76837158203125e-06,
+        "context_summary": 1.3113021850585938e-06,
+        "env_tokens": 9.5367431640625e-07,
+        "env_mask": 0.0,
+        "state_value": 4.172325134277344e-07,
+        "unit_affinity_speed": 1.9073486328125e-06,
+        "state_value_rem_time": 7.450580596923828e-08,
+        "outcome_probs": 1.1920928955078125e-07,
+        "damage_mean": 5.960464477539063e-08,
+        "damage_std": 2.9802322387695312e-08,
+        "win_rem_time": 4.470348358154297e-08,
+        "win_rem_time_std": 5.960464477539063e-08,
+        "cluster_win_probs": 1.1920928955078125e-07,
+        "p_win_epistemic_std": 0.0
+      },
+      "unknown_normal": {
+        "roster_ctx": 1.5497207641601562e-06,
+        "unit_affinity": 5.245208740234375e-06,
+        "context_summary": 1.9073486328125e-06,
+        "env_tokens": 1.1920928955078125e-06,
+        "env_mask": 0.0,
+        "state_value": 5.960464477539063e-08,
+        "unit_affinity_speed": 1.430511474609375e-06,
+        "state_value_rem_time": 1.1920928955078125e-07,
+        "outcome_probs": 6.184563972055912e-11,
+        "damage_mean": 0.0,
+        "damage_std": 2.9802322387695312e-08,
+        "win_rem_time": 1.1920928955078125e-07,
+        "win_rem_time_std": 2.9802322387695312e-08,
+        "cluster_win_probs": 5.960464477539063e-08,
+        "p_win_epistemic_std": 2.3283064365386963e-10
+      },
+      "batch_6": {
+        "roster_ctx": 2.2649765014648438e-06,
+        "unit_affinity": 6.67572021484375e-06,
+        "context_summary": 1.6093254089355469e-06,
+        "env_tokens": 1.430511474609375e-06,
+        "env_mask": 0.0,
+        "state_value": 5.960464477539063e-08,
+        "unit_affinity_speed": 1.9073486328125e-06,
+        "state_value_rem_time": 1.1920928955078125e-07,
+        "outcome_probs": 1.7881393432617188e-07,
+        "damage_mean": 5.960464477539063e-08,
+        "damage_std": 1.043081283569336e-07,
+        "win_rem_time": 1.1920928955078125e-07,
+        "win_rem_time_std": 5.960464477539063e-08,
+        "cluster_win_probs": 1.1920928955078125e-07,
+        "p_win_epistemic_std": 2.2351741790771484e-08
+      }
+    }
+  },
+  "tower_a": {
+    "file": "tower_a.onnx",
+    "sha256": "59855f37f402a69967c5f158f3033720c10ce9c6da64025280db87db610ed078",
+    "input_names": [
+      "quest_idx",
+      "area_idx",
+      "difficulty_idx",
+      "enemy_ids",
+      "enemy_mask",
+      "roster_unit_ids",
+      "roster_mask",
+      "relic_ids",
+      "relic_mask",
+      "enemy_feats",
+      "roster_unit_feats",
+      "global_feats",
+      "relic_feats"
+    ],
+    "output_names": [
+      "roster_ctx",
+      "unit_affinity",
+      "context_summary",
+      "env_tokens",
+      "env_mask",
+      "state_value",
+      "unit_affinity_speed",
+      "state_value_rem_time"
+    ],
+    "inputs": [
+      {
+        "name": "quest_idx",
+        "dtype": "tensor(int64)",
+        "shape": [
+          "batch"
+        ]
+      },
+      {
+        "name": "area_idx",
+        "dtype": "tensor(int64)",
+        "shape": [
+          "batch"
+        ]
+      },
+      {
+        "name": "difficulty_idx",
+        "dtype": "tensor(int64)",
+        "shape": [
+          "batch"
+        ]
+      },
+      {
+        "name": "enemy_ids",
+        "dtype": "tensor(int64)",
+        "shape": [
+          "batch",
+          5
+        ]
+      },
+      {
+        "name": "enemy_mask",
+        "dtype": "tensor(bool)",
+        "shape": [
+          "batch",
+          5
+        ]
+      },
+      {
+        "name": "roster_unit_ids",
+        "dtype": "tensor(int64)",
+        "shape": [
+          "batch",
+          64
+        ]
+      },
+      {
+        "name": "roster_mask",
+        "dtype": "tensor(bool)",
+        "shape": [
+          "batch",
+          64
+        ]
+      },
+      {
+        "name": "relic_ids",
+        "dtype": "tensor(int64)",
+        "shape": [
+          "batch",
+          32
+        ]
+      },
+      {
+        "name": "relic_mask",
+        "dtype": "tensor(bool)",
+        "shape": [
+          "batch",
+          32
+        ]
+      },
+      {
+        "name": "enemy_feats",
+        "dtype": "tensor(float)",
+        "shape": [
+          "batch",
+          5,
+          14
+        ]
+      },
+      {
+        "name": "roster_unit_feats",
+        "dtype": "tensor(float)",
+        "shape": [
+          "batch",
+          64,
+          49
+        ]
+      },
+      {
+        "name": "global_feats",
+        "dtype": "tensor(float)",
+        "shape": [
+          "batch",
+          41
+        ]
+      },
+      {
+        "name": "relic_feats",
+        "dtype": "tensor(float)",
+        "shape": [
+          "batch",
+          32,
+          24
+        ]
+      }
+    ],
+    "outputs": [
+      {
+        "name": "roster_ctx",
+        "dtype": "tensor(float)",
+        "shape": [
+          "batch",
+          64,
+          128
+        ]
+      },
+      {
+        "name": "unit_affinity",
+        "dtype": "tensor(float)",
+        "shape": [
+          "batch",
+          64
+        ]
+      },
+      {
+        "name": "context_summary",
+        "dtype": "tensor(float)",
+        "shape": [
+          "batch",
+          128
+        ]
+      },
+      {
+        "name": "env_tokens",
+        "dtype": "tensor(float)",
+        "shape": [
+          "batch",
+          "Concatenv_tokens_dim_1",
+          128
+        ]
+      },
+      {
+        "name": "env_mask",
+        "dtype": "tensor(bool)",
+        "shape": [
+          "batch",
+          37
+        ]
+      },
+      {
+        "name": "state_value",
+        "dtype": "tensor(float)",
+        "shape": [
+          "batch",
+          1
+        ]
+      },
+      {
+        "name": "unit_affinity_speed",
+        "dtype": "tensor(float)",
+        "shape": [
+          "batch",
+          64
+        ]
+      },
+      {
+        "name": "state_value_rem_time",
+        "dtype": "tensor(float)",
+        "shape": [
+          "batch",
+          1
+        ]
+      }
+    ]
+  },
+  "tower_b": {
+    "file": "tower_b.onnx",
+    "sha256": "a8d457ee5d50b7e1f5604f2a3b5fb4f57d905ef01bf3ce0ea1812fb60829a316",
+    "input_names": [
+      "roster_ctx",
+      "context_summary",
+      "team_roster_pos",
+      "team_slot_mask",
+      "team_pos_matrix",
+      "team_synergy",
+      "env_tokens",
+      "env_mask"
+    ],
+    "output_names": [
+      "outcome_probs",
+      "damage_mean",
+      "damage_std",
+      "win_rem_time",
+      "win_rem_time_std",
+      "cluster_win_probs",
+      "p_win_epistemic_std"
+    ],
+    "inputs": [
+      {
+        "name": "roster_ctx",
+        "dtype": "tensor(float)",
+        "shape": [
+          "batch",
+          64,
+          128
+        ]
+      },
+      {
+        "name": "context_summary",
+        "dtype": "tensor(float)",
+        "shape": [
+          "batch",
+          128
+        ]
+      },
+      {
+        "name": "team_roster_pos",
+        "dtype": "tensor(int64)",
+        "shape": [
+          "batch",
+          5
+        ]
+      },
+      {
+        "name": "team_slot_mask",
+        "dtype": "tensor(bool)",
+        "shape": [
+          "batch",
+          5
+        ]
+      },
+      {
+        "name": "team_pos_matrix",
+        "dtype": "tensor(float)",
+        "shape": [
+          "batch",
+          5,
+          5,
+          3
+        ]
+      },
+      {
+        "name": "team_synergy",
+        "dtype": "tensor(float)",
+        "shape": [
+          "batch",
+          17
+        ]
+      },
+      {
+        "name": "env_tokens",
+        "dtype": "tensor(float)",
+        "shape": [
+          "batch",
+          37,
+          128
+        ]
+      },
+      {
+        "name": "env_mask",
+        "dtype": "tensor(bool)",
+        "shape": [
+          "batch",
+          37
+        ]
+      }
+    ],
+    "outputs": [
+      {
+        "name": "outcome_probs",
+        "dtype": "tensor(float)",
+        "shape": [
+          "batch",
+          3
+        ]
+      },
+      {
+        "name": "damage_mean",
+        "dtype": "tensor(float)",
+        "shape": [
+          "batch",
+          1
+        ]
+      },
+      {
+        "name": "damage_std",
+        "dtype": "tensor(float)",
+        "shape": [
+          "batch",
+          1
+        ]
+      },
+      {
+        "name": "win_rem_time",
+        "dtype": "tensor(float)",
+        "shape": [
+          "batch",
+          1
+        ]
+      },
+      {
+        "name": "win_rem_time_std",
+        "dtype": "tensor(float)",
+        "shape": [
+          "batch",
+          1
+        ]
+      },
+      {
+        "name": "cluster_win_probs",
+        "dtype": "tensor(float)",
+        "shape": [
+          "batch",
+          4
+        ]
+      },
+      {
+        "name": "p_win_epistemic_std",
+        "dtype": "tensor(float)",
+        "shape": [
+          "batch",
+          1
+        ]
+      }
+    ],
+    "temperature": 1.1585781574249268,
+    "bucket_calibration": {
+      "global": {
+        "temperature": 0.9684187642150255,
+        "bias": -0.7925348237785466
+      },
+      "buckets": {
+        "normal": {
+          "temperature": 1.0427606417992532,
+          "bias": -0.7730091007140557,
+          "count": 10796
+        },
+        "unknown_normal": {
+          "temperature": 1.0847185146508713,
+          "bias": -0.7792682684091541,
+          "count": 800
+        },
+        "other_ex": {
+          "temperature": 1.0442996823404325,
+          "bias": -0.7086814323689573,
+          "count": 4138
+        },
+        "robot_ex": {
+          "temperature": 0.9778925959812215,
+          "bias": -0.6499887752155746,
+          "count": 5705
+        },
+        "special_dual_ex": {
+          "temperature": 0.9858514399951581,
+          "bias": -0.8687054635413669,
+          "count": 4987
+        },
+        "boss_3f_d5": {
+          "temperature": 0.8814950752334887,
+          "bias": -0.8054259385416974,
+          "count": 6471
+        },
+        "boss_5f_d5": {
+          "temperature": 0.8412749782945284,
+          "bias": -0.8919495629242536,
+          "count": 6878
+        }
+      },
+      "shrinkage": 0.05
+    }
+  }
+}

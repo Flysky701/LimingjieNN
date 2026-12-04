@@ -1,6 +1,6 @@
 # TASK · LimingjieNN 云端训练与自动监督任务书
 
-本任务书面向 **Google Colab / 云端 GPU** 运行环境及自动监督 Agent，记录云端目录约定、Round 0/1 完成基线、阶段门禁与 **20 CC 储备**。
+本任务书面向 **Google Colab / 云端 GPU** 运行环境及自动监督 Agent，记录云端目录约定、截至 Round 3 的完成基线、阶段门禁与 **20 CC 储备**。
 
 > 执行脚本与 Cell 入口以 [notebooks/colab_labyrinth_pipeline.ipynb](notebooks/colab_labyrinth_pipeline.ipynb)、[scripts/colab_setup_simulator.sh](scripts/colab_setup_simulator.sh) 及 `configs/*.json` 为准；执行规则见 [自动监督规则](docs/AGENT_SUPERVISION_RULES.md)。
 >
@@ -24,7 +24,7 @@
 
 ---
 
-## 2. 已完成基线（Round 0 & Round 1）
+## 2. 已完成基线（Round 0 至 Round 3）
 
 - [x] **Round 0 Pilot（Phase 0–4）**：25,000 唯一采样（68 分片 / 44,155 子局，13.02 sims/s），16/16 模拟器对账与四档消融验证通过。
 - [x] **Round 1（S0–S5 & ONNX 发布）**：
@@ -37,6 +37,10 @@
   - **256 场景真实模拟 A/B 基准（21 确认种子）**：综合胜率从 `s4_m2b_r1_seed43` 基线的 **72.41%** 提升至 **79.45%**（**+7.04 pp**），Regret 从 **0.1157** 降至 **0.0454**；高难 Suite 2 胜率 **57.96% → 66.78%**（Boss 3F/5F 分别提升 +13.99 pp / +15.77 pp）；状态估值 `state_value` 在高难残局 MAE 从旧版 `part_b_48` 的 **0.1955** 降至 **0.0485**。
   - **离线评测**：S4 冻结测试集（22,419 条）AUROC **0.9894**（通过门禁）、成对排序准确率 **85.94%**；R2 对比验证集（4,480 条）AUROC **0.9742**、组内成对排序准确率 **91.02%**。
   - **ONNX v2 验收**：双塔合计 **9,519,021 字节（9.078 MiB < 10 MB）**，`max_abs_diff = 8.583e-6 < 1e-4`，单线程 CPU（ORT 1.23.2，200 上下文）`tower_a` p95 **1.67 ms**、`tower_b_64` p95 **6.55 ms**、`full_512` p95 **53.16 ms**。交付包见 [models/r2b_cross_vpi_seed43/](models/r2b_cross_vpi_seed43/README.md)。
+- [x] **Round 3（schema v2 与 ONNX v3 发布）**
+  - 采用角色 / 敌人 / 遗物 **49 / 14 / 24** 维特征，按父状态隔离封存数据。发布 `r3_v3_a128_b128_dist4_s45` 蒸馏学生，双塔宽度 128 / 128、seed 45、最佳 epoch 12。训练与导出入口见 [scripts/train_round3_colab.py](scripts/train_round3_colab.py)。
+  - 256 个真实模拟场景的综合确认胜率 **79.20%**、Regret **0.04781**，高难 Suite 2 胜率 **66.96%**。S4 封存测试集 **22,419 条**，分桶校准后 AUROC **0.98954**、胜率 Brier **0.03668**。
+  - 双塔合计 **9,957,161 字节**，黄金用例串联 `max_abs_diff = 7.62939453125e-06`。封存 CPU 延迟中 Tower A p95 **1.07 ms**、Tower B 64 队 p95 **6.61 ms**、512 候选估算 p95 **53.96 ms**。交付包见 [models/r3_v3_a128_b128_dist4_s45/](models/r3_v3_a128_b128_dist4_s45/README.md)。
 - [ ] **Phase 5 · Path B 离线真实地图回放基准**：待客户端提供脱敏 `replays.jsonl` 后在 `env/run_env.py` 执行对照。
 
 ---

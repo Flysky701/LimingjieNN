@@ -22,6 +22,7 @@ from labyrinth_nn.data.sample_schema import NUM_OUTCOME_CLASSES, OUTCOME_NAMES, 
 from labyrinth_nn.models.critic import CriticConfig, TowerAOnnxWrapper, TowerBOnnxWrapper, TwoTowerBattleCritic
 
 CASES = ("empty_relics", "underfull_team", "tied_search_area_width", "gold_unknown", "robot_ex", "boss_5f_d5")
+V3_EXTRA_CASES = ("unknown_normal",)
 TOLERANCE = 1e-4
 
 
@@ -35,8 +36,9 @@ def _golden_cases(catalog, config):
         by_width[catalog.units[uid].search_area_width].append(uid)
     tied = next((group[:2] for group in by_width.values() if len(group) >= 2), None)
     quests = sorted(catalog.quests.values(), key=lambda q: q.quest_id)
+    case_names = CASES + (V3_EXTRA_CASES if config.is_v3() else ())
     results = []
-    for name in CASES:
+    for name in case_names:
         fixture_catalog = catalog
         overrides = {}
         team = ids[:min(5, config.roster_max_len)]
@@ -54,17 +56,21 @@ def _golden_cases(catalog, config):
                 changed = replace(second, search_area_width=first.search_area_width, static_feats=static)
                 fixture_catalog = replace(catalog, units={**catalog.units, second.unit_id: changed})
                 overrides["unit_search_area_width"] = {str(second.unit_id): first.search_area_width}
-        bucket = name if name in ("robot_ex", "boss_5f_d5") else "normal"
-        quest = next((q for q in quests if q.bucket == bucket), None)
-        if quest is None:
-            # An unseen quest uses vocabulary index zero just as it would in production.
-            qid = min([0, *catalog.quests]) - 1
-            enemy_ids = [eid for eid in catalog.sorted_enemy_ids()
-                         if bucket != "boss_5f_d5" or catalog.enemies[eid].is_boss_unit][:5]
-            quest = QuestEntry(qid, 0, 0, 5 if bucket == "boss_5f_d5" else 1, 90, 0, enemy_ids, 0,
-                               f"golden-{bucket}", bucket)
-            fixture_catalog = replace(fixture_catalog, quests={**fixture_catalog.quests, qid: quest})
-            overrides["synthetic_quest"] = {"quest_id": qid, "enemy_ids": enemy_ids, "bucket": bucket}
+        if name == "unknown_normal":
+            quest = QuestEntry(0, 0, 1, 4, 90, 0, [], 0, "unknown_normal", "unknown_normal")
+            bucket = "unknown_normal"
+        else:
+            bucket = name if name in ("robot_ex", "boss_5f_d5") else "normal"
+            quest = next((q for q in quests if q.bucket == bucket), None)
+            if quest is None:
+                # An unseen quest uses vocabulary index zero just as it would in production.
+                qid = min([0, *catalog.quests]) - 1
+                enemy_ids = [eid for eid in catalog.sorted_enemy_ids()
+                             if bucket != "boss_5f_d5" or catalog.enemies[eid].is_boss_unit][:5]
+                quest = QuestEntry(qid, 0, 0, 5 if bucket == "boss_5f_d5" else 1, 90, 0, enemy_ids, 0,
+                                   f"golden-{bucket}", bucket)
+                fixture_catalog = replace(fixture_catalog, quests={**fixture_catalog.quests, qid: quest})
+                overrides["synthetic_quest"] = {"quest_id": qid, "enemy_ids": enemy_ids, "bucket": bucket}
         relics = [] if name == "empty_relics" else catalog.sorted_relic_ids()[:config.relic_max_len]
         owned = list(dict.fromkeys(team + ids))[:config.roster_max_len]
         roles = [sum(catalog.units[u].role_id == role for u in owned) for role in range(1, 9)]
@@ -72,7 +78,8 @@ def _golden_cases(catalog, config):
         sample = BattleSample(
             sample_id=name, round_id="onnx_golden", source="sim", db_version=catalog.db_version,
             quest_id=quest.quest_id, canonical_wave_sig=quest.canonical_wave_sig, bucket=bucket,
-            area=5 if name == "boss_5f_d5" else quest.area, difficulty=5 if name == "boss_5f_d5" else 1,
+            area=5 if name == "boss_5f_d5" else quest.area,
+            difficulty=5 if name in ("boss_5f_d5", "unknown_normal") else 1,
             guild_id=0, team_unit_ids=team, owned_unit_ids=owned, owned_unit_count=len(owned),
             owned_role_counts=roles, owned_talent_counts=talents, relic_ids=relics,
             mark_stacks=catalog.mark_stacks_for_relics(relics), alpha_rupee=None if name == "gold_unknown" else 6400,
@@ -151,7 +158,8 @@ def export_onnx(model: TwoTowerBattleCritic | str | Path, catalog: FeatureCatalo
         CriticConfig.from_dict(model.config.to_dict(), catalog)
         model = copy.deepcopy(model)
     model = model.cpu().float().eval()
-    is_v2 = bool(model.config.use_cross_rerank or model.config.use_state_value_head)
+    is_v3 = model.config.is_v3()
+    is_v2 = bool(not is_v3 and (model.config.use_cross_rerank or model.config.use_state_value_head))
     a, b = TowerAOnnxWrapper(model).eval(), TowerBOnnxWrapper(model).eval()
     cases = _golden_cases(catalog, model.config)
     root = Path(out_dir)
@@ -182,7 +190,8 @@ def export_onnx(model: TwoTowerBattleCritic | str | Path, catalog: FeatureCatalo
             return {**_compare(f"{label}/tower_a", pt_a, ort_a), **_compare(f"{label}/tower_b", pt_b, ort_b)}
 
         checks = {case["name"]: verify([row], case["name"], case) for row, case in cases}
-        checks["batch_6"] = verify([row for row, _ in cases], "batch_6")
+        batch_label = f"batch_{len(cases)}"
+        checks[batch_label] = verify([row for row, _ in cases], batch_label)
         validation = {"batch_sizes": [1, len(cases)], "max_abs_diff": max(max(d.values()) for d in checks.values()),
                       "tolerance": TOLERANCE, "max_abs_diff_by_output": checks}
         golden = {"cases": [case for _, case in cases], "validation": validation}
@@ -194,11 +203,19 @@ def export_onnx(model: TwoTowerBattleCritic | str | Path, catalog: FeatureCatalo
                 "relic_max_len", "roster_max_len", "max_areas", "max_difficulties")
         dimensions = {k: config[k] for k in dims}
         dimensions.update(team_slots=5, enemy_slots=5, num_outcome_classes=NUM_OUTCOME_CLASSES)
-        if is_v2:
+        if is_v2 or is_v3:
             dimensions["n_relic_queries"] = config["n_relic_queries"]
         if model.config.use_cross_rerank:
             dimensions["env_slots"] = 5 + config["relic_max_len"]
-        manifest = {"format": "limingjie_twotower_onnx_v2" if is_v2 else "limingjie_twotower_onnx_v1",
+        if is_v3:
+            dimensions["d_team"] = model.config.effective_team_dim()
+            dimensions["n_team_heads"] = model.config.effective_team_heads()
+            dimensions["relic_feat_dim"] = config["relic_feat_dim"]
+            dimensions["catalog_schema_version"] = catalog.schema_version
+            if model.config.use_v3_heads:
+                dimensions["num_normal_clusters"] = 4
+        fmt = "limingjie_twotower_onnx_v3" if is_v3 else ("limingjie_twotower_onnx_v2" if is_v2 else "limingjie_twotower_onnx_v1")
+        manifest = {"format": fmt,
                     "ablation_mode": config["ablation_mode"],
                     "catalog_sha256": catalog_hash, "opset_version": 17, "files": files,
                     "dimensions": dimensions, "outcome_names": list(OUTCOME_NAMES),

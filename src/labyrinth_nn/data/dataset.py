@@ -12,7 +12,7 @@ from typing import Any
 from labyrinth_nn.catalog.schema import (
     ATTR_BONUS_TABLE, ENEMY_STATIC_FEAT_NAMES, GLOBAL_FEAT_NAMES, MARK_THRESHOLDS,
     TEAM_POS_CHANNELS, TEAM_SYNERGY_FEAT_NAMES, UNIT_MECH_FLAG_NAMES,
-    UNIT_STATIC_FEAT_NAMES, EnemyEntry, FeatureCatalog, UnitEntry,
+    UNIT_STATIC_FEAT_NAMES, EnemyEntry, FeatureCatalog, RelicEntry, UnitEntry,
 )
 from labyrinth_nn.data.sample_schema import BattleSample, NUM_OUTCOME_CLASSES, OUTCOME_WIN
 
@@ -26,34 +26,59 @@ def _log(value: float) -> float:
     return math.log1p(max(0.0, value))
 
 
-def unit_static_features(unit: UnitEntry | None) -> list[float]:
+def unit_static_features(unit: UnitEntry | None, dim: int | None = None) -> list[float]:
+    target_dim = len(UNIT_STATIC_FEAT_NAMES) if dim is None else dim
     if unit is None:
-        return [0.0] * len(UNIT_STATIC_FEAT_NAMES)
-    if len(unit.static_feats) == len(UNIT_STATIC_FEAT_NAMES):
+        return [0.0] * target_dim
+    if len(unit.static_feats) == target_dim:
+        return list(unit.static_feats)
+    if dim is None and unit.static_feats:
         return list(unit.static_feats)
     panels = (unit.panel_hp, unit.panel_atk, unit.panel_magic_str, unit.panel_def,
               unit.panel_magic_def, unit.panel_dodge, unit.panel_life_steal,
               unit.panel_hp_recovery_rate, unit.panel_energy_recovery_rate,
               unit.panel_energy_reduce_rate)
-    return [
+    base = [
         unit.search_area_width / 1000.0, float(unit.atk_type == 1), float(unit.atk_type == 2),
         float(unit.has_6star), float(unit.has_ue1), float(unit.has_ue2),
         float(unit.has_labyrinth_replace), *map(_log, panels),
         *(float(unit.mech_flags.get(name, False)) for name in UNIT_MECH_FLAG_NAMES),
     ]
+    if len(base) < target_dim:
+        base.extend([0.0] * (target_dim - len(base)))
+    return base[:target_dim]
 
 
-def enemy_static_features(enemy: EnemyEntry | None) -> list[float]:
+def enemy_static_features(enemy: EnemyEntry | None, dim: int | None = None) -> list[float]:
+    target_dim = len(ENEMY_STATIC_FEAT_NAMES) if dim is None else dim
     if enemy is None:
-        return [0.0] * len(ENEMY_STATIC_FEAT_NAMES)
-    if len(enemy.static_feats) == len(ENEMY_STATIC_FEAT_NAMES):
+        return [0.0] * target_dim
+    if len(enemy.static_feats) == target_dim:
         return list(enemy.static_feats)
-    return [
+    if dim is None and enemy.static_feats:
+        return list(enemy.static_feats)
+    base = [
         enemy.level / 100.0, _log(enemy.hp), _log(enemy.atk), _log(enemy.magic_str),
         _log(enemy.physical_def), _log(enemy.magic_def), _log(enemy.dodge),
         _log(enemy.accuracy), float(enemy.is_boss_unit), float(enemy.has_dot_resist),
         float(enemy.has_cc_resist),
     ]
+    if len(base) < target_dim:
+        base.extend([0.0] * (target_dim - len(base)))
+    return base[:target_dim]
+
+
+def relic_static_features(relic: RelicEntry | None, dim: int) -> list[float]:
+    if dim <= 0:
+        return []
+    if relic is None:
+        return [0.0] * dim
+    if len(relic.static_feats) == dim:
+        return list(relic.static_feats)
+    feats = list(relic.static_feats[:dim])
+    if len(feats) < dim:
+        feats.extend([0.0] * (dim - len(feats)))
+    return feats
 
 
 def _pad(values: Sequence, length: int) -> list:
@@ -181,19 +206,22 @@ def featurize_sample(
     quest = catalog.quests.get(sample.quest_id)
     enemies = _pad(quest.enemy_ids if quest else [], 5)
     relics = _pad(visible_relic_ids, relic_max_len)
+    unit_dim = len(catalog.unit_feat_names) or len(UNIT_STATIC_FEAT_NAMES)
+    enemy_dim = len(catalog.enemy_feat_names) or len(ENEMY_STATIC_FEAT_NAMES)
+    relic_dim = len(catalog.relic_feat_names)
     counts = sample.outcome_counts
     if len(counts) != NUM_OUTCOME_CLASSES or any(c < 0 for c in counts):
         raise ValueError("outcome_counts must contain three nonnegative counts")
     total = sum(counts)
     has_time = sample.mean_win_rem_time is not None and counts[OUTCOME_WIN] > 0
-    return {
+    result = {
         **team, "team_roster_pos": [roster_pos.get(uid, 0) for uid in team["team_unit_ids_sorted"]],
         "roster_raw_ids": roster, "roster_mask": [bool(uid) for uid in roster],
         "roster_unit_ids": [0 if uid and draw(unit_id_dropout) else unit_to_idx.get(uid, 0) for uid in roster],
-        "roster_unit_feats": [unit_static_features(catalog.units.get(uid)) for uid in roster],
+        "roster_unit_feats": [unit_static_features(catalog.units.get(uid), unit_dim) for uid in roster],
         "quest_idx": quest_to_idx.get(sample.quest_id, 0), "area_idx": max(0, sample.area),
         "difficulty_idx": max(0, sample.difficulty), "enemy_ids": [enemy_to_idx.get(e, 0) for e in enemies],
-        "enemy_feats": [enemy_static_features(catalog.enemies.get(e)) for e in enemies],
+        "enemy_feats": [enemy_static_features(catalog.enemies.get(e), enemy_dim) for e in enemies],
         "enemy_mask": [bool(e) for e in enemies], "relic_ids": [relic_to_idx.get(r, 0) for r in relics],
         "relic_mask": [bool(r) for r in relics], "global_feats": [global_values[n] for n in GLOBAL_FEAT_NAMES],
         "outcome_probs_target": [c / total for c in counts] if total else [0.0, 0.0, 1.0],
@@ -207,6 +235,9 @@ def featurize_sample(
             relic.gold_scaling for rid in visible_relic_ids if (relic := catalog.relics.get(rid)) is not None
         ),
     }
+    if relic_dim > 0:
+        result["relic_feats"] = [relic_static_features(catalog.relics.get(r), relic_dim) for r in relics]
+    return result
 
 
 def mask_gold_sample(sample: BattleSample) -> BattleSample:
@@ -291,10 +322,19 @@ class BattleDataset:
 
 _INT_FIELDS = {"quest_idx", "area_idx", "difficulty_idx", "enemy_ids", "relic_ids",
                "roster_unit_ids", "team_roster_pos"}
-_BOOL_FIELDS = {"enemy_mask", "relic_mask", "roster_mask", "team_slot_mask",
-                "has_outcome_target", "has_win_target", "has_state_value_target", "has_damage_target"}
-_FLOAT_FIELDS = {"roster_unit_feats", "enemy_feats", "global_feats", "team_pos_matrix",
-                 "team_synergy", "outcome_probs_target", "mean_damage_ratio", "mean_win_rem_time", "state_value_target"}
+_BOOL_FIELDS = {
+    "enemy_mask", "relic_mask", "roster_mask", "team_slot_mask",
+    "has_outcome_target", "has_win_target", "has_state_value_target", "has_damage_target",
+    "has_state_value_rem_time_target", "has_time_std_target", "has_cluster_win_target",
+    "has_teacher_target", "has_teacher_cluster_target",
+}
+_FLOAT_FIELDS = {
+    "roster_unit_feats", "enemy_feats", "relic_feats", "global_feats", "team_pos_matrix",
+    "team_synergy", "outcome_probs_target", "mean_damage_ratio", "mean_win_rem_time",
+    "state_value_target", "state_value_rem_time_target", "win_rem_time_std_target",
+    "cluster_win_target", "sample_reliability_weight",
+    "teacher_outcome_probs", "teacher_win_rem_time", "teacher_p_win_std", "teacher_cluster_win_probs",
+}
 
 
 def collate_battle_batch(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
@@ -302,7 +342,26 @@ def collate_battle_batch(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
     torch = _torch()
     if not rows:
         raise ValueError("cannot collate an empty battle batch")
-    optional = {"state_value_target", "has_state_value_target", "has_damage_target", "has_outcome_target"}
+    optional_defaults: dict[str, Any] = {
+        "has_damage_target": True,
+        "has_outcome_target": True,
+        "state_value_target": 0.0,
+        "has_state_value_target": False,
+        "state_value_rem_time_target": 0.0,
+        "has_state_value_rem_time_target": False,
+        "win_rem_time_std_target": 0.0,
+        "has_time_std_target": False,
+        "cluster_win_target": [0.0, 0.0, 0.0, 0.0],
+        "has_cluster_win_target": False,
+        "sample_reliability_weight": 1.0,
+        "teacher_outcome_probs": [0.0, 0.0, 1.0],
+        "teacher_win_rem_time": 0.0,
+        "teacher_p_win_std": 0.0,
+        "teacher_cluster_win_probs": [0.0, 0.0, 0.0, 0.0],
+        "has_teacher_target": False,
+        "has_teacher_cluster_target": False,
+    }
+    optional = set(optional_defaults)
     batch = {name: [row[name] for row in rows] for name in rows[0] if name not in optional}
     for flag in ("has_damage_target", "has_outcome_target"):
         if any(flag in row for row in rows):
@@ -311,6 +370,25 @@ def collate_battle_batch(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
         batch["state_value_target"] = [row.get("state_value_target", 0.0) for row in rows]
         batch["has_state_value_target"] = [
             row.get("has_state_value_target", "state_value_target" in row) for row in rows]
+    for target_key, mask_key in (
+        ("state_value_rem_time_target", "has_state_value_rem_time_target"),
+        ("win_rem_time_std_target", "has_time_std_target"),
+        ("cluster_win_target", "has_cluster_win_target"),
+    ):
+        if any(target_key in row or mask_key in row for row in rows):
+            batch[target_key] = [row.get(target_key, optional_defaults[target_key]) for row in rows]
+            batch[mask_key] = [row.get(mask_key, target_key in row) for row in rows]
+    if any("sample_reliability_weight" in row for row in rows):
+        batch["sample_reliability_weight"] = [row.get("sample_reliability_weight", 1.0) for row in rows]
+    teacher_keys = ("teacher_outcome_probs", "teacher_win_rem_time", "teacher_p_win_std", "teacher_cluster_win_probs",
+                    "has_teacher_target", "has_teacher_cluster_target")
+    if any(k in row for row in rows for k in teacher_keys):
+        for k in ("teacher_outcome_probs", "teacher_win_rem_time", "teacher_p_win_std", "teacher_cluster_win_probs"):
+            batch[k] = [row.get(k, optional_defaults[k]) for row in rows]
+        batch["has_teacher_target"] = [
+            row.get("has_teacher_target", "teacher_outcome_probs" in row) for row in rows]
+        batch["has_teacher_cluster_target"] = [
+            row.get("has_teacher_cluster_target", "teacher_cluster_win_probs" in row) for row in rows]
     for fields, dtype in ((_INT_FIELDS, torch.long), (_BOOL_FIELDS, torch.bool),
                           (_FLOAT_FIELDS, torch.float32)):
         for name in fields & batch.keys():
