@@ -116,6 +116,23 @@ $env:PYTHONPATH = (Resolve-Path -LiteralPath ".\src").Path
   --dry-run 2000
 ```
 
+### 主库更新后比较特征目录
+
+用上面的命令从新主库生成独立的 `artifacts/feature_pack_v2.json`，把 `--db-version` 改成新库的实际版本。保留原发布包，在仓库根目录运行以下只读检查。此步骤只需 Python 3.11+ 标准库。
+
+```powershell
+$env:PYTHONPATH = (Resolve-Path -LiteralPath ".\src").Path
+python -m labyrinth_nn.catalog.compare_catalogs `
+  --baseline "models/r3_v3_a128_b128_dist4_s45/feature_pack.json" `
+  --candidate "artifacts/feature_pack_v2.json"
+```
+
+退出码 `0` 表示两个目录的内容哈希相同，`1` 表示有差异，两者都向标准输出写入 JSON。输入文件不可读、内容不完整或 `catalog_sha256` 校验失败时返回 `2`，错误写入标准错误。
+
+先看 `tables` 中角色、敌人、关卡和遗物的 `added_ids`、`removed_ids` 和 `reindexed`。词表按 ID 升序从 1 编号，在中间插入 ID 会让旧 ID 指向不同的嵌入行。即使只在末尾新增，旧权重也没有为新 ID 训练对应的行。
+
+`changed_ids` 和 `changed_fields` 分别列出已有记录中发生变化的 ID 和各字段变化的记录数。`feature_layout_changes` 包含特征列顺序的变化，`other_changed_sections` 包含计分规则等其余数据的变化。报告用于定位差异，不能据此直接替换旧模型的特征目录。更新发布包前仍需按训练、导出和对齐流程验证。
+
 ### 训练、导出与离线回放
 
 - **Round 3 训练与导出**：入口脚本见 [scripts/train_round3_colab.py](scripts/train_round3_colab.py)，云端目录与各轮验收门禁见 [TASK.md](TASK.md)，Colab 端到端流水线见 [notebooks/colab_labyrinth_pipeline.ipynb](notebooks/colab_labyrinth_pipeline.ipynb)。
