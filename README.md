@@ -9,8 +9,9 @@ Path B 官方结算分规划参考实现与 ONNX 模型发布仓库。
 [![ONNX Protocol](https://img.shields.io/badge/Export-ONNX_v3_%28opset_17%29-EE4C2C?style=flat-square)](models/r3_v3_a128_b128_dist4_s45/README.md)
 [![Bundle Budget](https://img.shields.io/badge/Dual--Tower-%3C10_MB-6952d5?style=flat-square)](#已发布模型)
 [![Companion Repo](https://img.shields.io/badge/Desktop-LimingjieDesktop-2ea44f?style=flat-square)](https://github.com/Flysky701/LimingjieDesktop)
+[![License: CC BY-NC-SA 4.0](https://img.shields.io/badge/License-CC_BY--NC--SA_4.0-D97706?style=flat-square)](LICENSE)
 
-[已发布模型](#已发布模型) · [核心架构](#核心架构) · [仓库结构](#仓库结构) · [快速开始](#快速开始) · [与桌面端集成](#与桌面端集成) · [云端训练任务书](TASK.md) · [桌面端 LimingjieDesktop](https://github.com/Flysky701/LimingjieDesktop)
+[已发布模型](#已发布模型) · [核心架构](#核心架构) · [仓库结构](#仓库结构) · [快速开始](#快速开始) · [与桌面端集成](#与桌面端集成) · [协议与引用](#协议与引用) · [云端训练任务书](TASK.md) · [桌面端 LimingjieDesktop](https://github.com/Flysky701/LimingjieDesktop)
 
 </div>
 
@@ -76,6 +77,8 @@ LimingjieNN/
 ├── scripts/                         # 离线模拟器初始化、本地基准与 Round 3 训练/导出脚本
 ├── src/labyrinth_nn/                # catalog / data / models / train / export / planning / env / active_mining
 ├── tests/                           # 纯标准库单测 + PyTorch / ONNX Runtime 数值对齐测试
+├── CITATION.cff                     # GitHub 标准引用元数据（Cite this repository）
+├── LICENSE                          # CC BY-NC-SA 4.0 协议全文
 ├── pyproject.toml                   # Python 3.11+ 包元信息与 train / dev 依赖分组
 └── TASK.md                          # 云端训练目录约定、封存门禁与预算储备
 ```
@@ -158,3 +161,33 @@ python -m labyrinth_nn.catalog.compare_catalogs `
 | [云端训练与自动监督任务书](TASK.md) | 云端目录约定、各轮基线记录、封存发布门禁与算力储备 |
 | [自动监督规则](docs/AGENT_SUPERVISION_RULES.md) | 云端自动化训练监督约束与异常停机规范 |
 | [LimingjieDesktop 桌面客户端](https://github.com/Flysky701/LimingjieDesktop) | Windows 桌面端源码、便携包发布与[开发说明](https://github.com/Flysky701/LimingjieDesktop/blob/main/docs/DEVELOPMENT.md) |
+
+## 协议与引用
+
+Copyright © 2026 **Flysky701**. All rights reserved except as granted under the license below.
+
+本仓库全部内容（包括源代码、训练与规划脚本、文档及 `models/` 下发布的 ONNX 模型与发布包）统一采用 **[Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0)](https://creativecommons.org/licenses/by-nc-sa/4.0/)** 协议授权，完整协议文本见 [LICENSE](LICENSE)。
+
+在遵守本协议的前提下，你可以自由使用、引用、修改与分享本项目，但必须同时满足以下条件：
+
+- **署名（BY）**：在项目文档、视频、文章或二次开发作品中引用本项目代码、思路或模型权重时，需清晰注明原作者 **Flysky701**、项目名称 **LimingjieNN** 及原始仓库地址（`https://github.com/Flysky701/LimingjieNN`），并标明是否进行了修改。
+- **非商业性使用（NC）**：**禁止任何商业用途**（包括但不限于集成至付费软件/插件、收费代打或在线收费服务、商业引流等）。如需商业授权，请联系作者 **Flysky701**。
+- **相同方式共享（SA）**：基于本项目修改、集成或微调产生的衍生代码与衍生模型，必须同样以 **CC BY-NC-SA 4.0** 协议公开共享，**禁止闭源**。
+
+### 引用格式
+
+GitHub 仓库页面可直接点击右侧 **“Cite this repository”**（元数据见 [CITATION.cff](CITATION.cff)），或参考以下格式：
+
+```markdown
+本项目引用了 Flysky701 的 [LimingjieNN](https://github.com/Flysky701/LimingjieNN)（基于 CC BY-NC-SA 4.0 协议）。
+```
+
+```bibtex
+@software{Flysky701_LimingjieNN_2026,
+  author  = {Flysky701},
+  title   = {{LimingjieNN}},
+  year    = {2026},
+  url     = {https://github.com/Flysky701/LimingjieNN},
+  license = {CC-BY-NC-SA-4.0}
+}
+```

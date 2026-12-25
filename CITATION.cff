@@ -1,0 +1,12 @@
+cff-version: 1.2.0
+message: "If you use or reference this repository or its released ONNX models, please cite it as below."
+type: software
+title: "LimingjieNN"
+abstract: "Offline two-tower battle critic, Path B official-score planner reference implementation, and ONNX model release repository for Princess Connect! Re:Dive (CN) Labyrinth."
+authors:
+  - name: "Flysky701"
+version: "0.1.0"
+date-released: "2026-12-25"
+license: CC-BY-NC-SA-4.0
+repository-code: "https://github.com/Flysky701/LimingjieNN"
+url: "https://github.com/Flysky701/LimingjieNN"
