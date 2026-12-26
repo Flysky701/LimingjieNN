@@ -95,6 +95,8 @@ def audit(rows, catalog):
         coverage.update(pwin_coverage(row, episode, catalog, vocab))
         known = episode.initial_gold_known
         attempts = episode.desktop_attempts or ()
+        totals['final_units_known'] += episode.final_unit_count is not None
+        totals['final_relics_known'] += episode.final_relic_count is not None
         totals['known_gold'] += known
         totals['maps_linked'] += bool(attempts)
         totals['maps_linked_known_gold'] += bool(attempts) and known
@@ -104,6 +106,9 @@ def audit(rows, catalog):
             if sample is None:
                 raise ValueError('attempt lookup failed')
             totals['linked_event' if a.event else 'linked_map'] += 1
+            totals['linked_selection'] += a.selection is not None
+            if a.after_failure is not None:
+                totals['after_failure_' + a.after_failure] += 1
             totals['linked_multi'] += len(a.teams) > 1
             totals['linked_teams'] += len(a.teams)
             if known and not a.event:

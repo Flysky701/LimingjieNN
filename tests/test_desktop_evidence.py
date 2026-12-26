@@ -29,6 +29,29 @@ def export():
 
 
 class DesktopEvidenceTests(unittest.TestCase):
+    def test_desktop_decision_metadata_is_optional_and_separate_from_submission(self):
+        row = export()
+        legacy = MapReplayEpisode.from_dict(row)
+        self.assertIsNone(legacy.desktop_attempts[0].selection)
+        self.assertIsNone(legacy.final_unit_count)
+        row.update(final_unit_count=9, final_relic_count=0)
+        row['battle_samples'][0].update(team_index=1, submitted_teams=[[2]])
+        row['battle_team_attempts'] = [dict(sampleId='s', roundId='r', teamIndex=1, teamUnitIds=[2])]
+        row['battle_samples'][0]['runs'][0].update(result=1, outcome_class=2)
+        row['battle_samples'][0]['outcome_counts'] = [0, 0, 1]
+        receipt = row['ledger_entries'][-1]
+        receipt.update(outcome='1', afterFailure='RETRY', selection=dict(
+            eligibleUnitIds=[2, 1], unavailableUnitIds=[3], committedUnitIds=[],
+            recommendedUnitIds=[1], requestedFormation='STABLE', effectiveFormation=None,
+            formationFallback=None, modelStatus='LOW_CONFIDENCE_FALLBACK', retryCount=0))
+        episode = MapReplayEpisode.from_dict(row)
+        a, = episode.desktop_attempts
+        self.assertEqual((episode.final_unit_count, episode.final_relic_count), (9, 0))
+        self.assertEqual(episode.initial_state, legacy.initial_state)
+        self.assertEqual((a.selection.eligible, a.selection.recommended, a.after_failure), ((2, 1), (1,), 'RETRY'))
+        self.assertIsNotNone(episode.recorded_sample(2, 's', 'r', [[2]]))
+        self.assertIsNone(episode.recorded_sample(2, 's', 'r', [[1]]))
+
     def test_anchor_and_conflict(self):
         row = export()
         episode = MapReplayEpisode.from_dict(row)

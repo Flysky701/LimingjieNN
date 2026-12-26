@@ -163,6 +163,8 @@ class MapReplayEpisode:
     # Keep missing replay balances distinguishable from explicit zero in the numeric planner.
     initial_gold_known: bool = False
     desktop_attempts: tuple[DesktopAttempt, ...] | None = None
+    final_unit_count: int | None = None
+    final_relic_count: int | None = None
 
     def __post_init__(self):
         if not isinstance(self.guild_bonuses_applied, bool):
@@ -223,6 +225,8 @@ class MapReplayEpisode:
                       initial_state=_opening_state(initial), initial_counts=ScoreCounts(**counts) if counts is not None else None,
                       initial_gold_known=initial.get("gold") is not None or initial.get("initial_gold") is not None,
                       desktop_attempts=attempts,
+                      final_unit_count=data.get("final_unit_count"),
+                      final_relic_count=data.get("final_relic_count"),
                       node_data={int(k): _node_data(v) for k, v in data.get("node_data", {}).items()},
                       outcome_specs=specs, event_tree=events, restart_time_sec=float(data.get("restart_time_sec", 1)),
                       max_refreshes=data.get("max_refreshes"),

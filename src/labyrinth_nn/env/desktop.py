@@ -1,6 +1,6 @@
 """Desktop observations, scoped to one exported episode. No counterfactual outcomes."""
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from labyrinth_nn.planning.route_dp import BlockType
 
@@ -41,12 +41,35 @@ def opening_balance(row):
 
 
 @dataclass(frozen=True)
+class DesktopSelection:
+    eligible: tuple[int, ...]
+    unavailable: tuple[int, ...]
+    committed: tuple[int, ...]
+    recommended: tuple[int, ...]
+    requested_formation: str
+    effective_formation: str | None
+    formation_fallback: str | None
+    model_status: str | None
+    retry_count: int
+
+    @classmethod
+    def from_dict(cls, raw):
+        return cls(tuple(raw['eligibleUnitIds']), tuple(raw['unavailableUnitIds']),
+                   tuple(raw['committedUnitIds']), tuple(raw['recommendedUnitIds']),
+                   raw['requestedFormation'], raw.get('effectiveFormation'),
+                   raw.get('formationFallback'), raw.get('modelStatus'), raw['retryCount'])
+
+
+@dataclass(frozen=True)
 class DesktopAttempt:
     block_id: int
     event: bool
     sample_id: str
     round_id: str
     teams: tuple[tuple[int, ...], ...]
+    # Observations describe the receipt but are not lookup keys or planner inputs.
+    selection: DesktopSelection | None = field(default=None, compare=False)
+    after_failure: str | None = field(default=None, compare=False)
 
 
 def linked_attempts(row):
@@ -100,4 +123,10 @@ def linked_attempts(row):
                 or [t['teamUnitIds'] for t in teams[key]] != submitted
                 or any(t['roundId'] != s['round_id'] for t in teams[key])):
             continue
-        yield DesktopAttempt(n['block_id'], event, key, s['round_id'], tuple(map(tuple, submitted)))
+        selection = e.get('selection')
+        action = e.get('afterFailure')
+        if action is not None and (e['outcome'] not in ('1', '2') or
+                                   action not in ('RETRY', 'RETRY_MULTI', 'REQUEST_REROLL')):
+            raise ValueError('invalid Desktop failure action')
+        yield DesktopAttempt(n['block_id'], event, key, s['round_id'], tuple(map(tuple, submitted)),
+                             DesktopSelection.from_dict(selection) if selection is not None else None, action)
