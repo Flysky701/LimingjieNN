@@ -30,7 +30,7 @@ def shop_frontier(incoming, shelves, fees, discount, unit, relic):
     return frontier(leave)
 
 
-def fixed_map_upper(episode):
+def fixed_map_upper(episode, *, event_trees_by_node=None):
     """Hindsight only, for the default generated Saren maps. Never feed this into planning."""
     profile = episode.economy_profile
     settings = env.DEFAULT_SETTINGS
@@ -59,7 +59,8 @@ def fixed_map_upper(episode):
         payout = defaults[i].gold_delta if data.gold_delta is None else data.gold_delta
         states = [(s + gain, g + payout) for s, g in frontier(incoming[i])]
         if n.block_type == env.BlockType.EVENT:
-            leaves = _enumerate_event_leaves(data.event_id, tree, unit, relic, True)
+            rules = (event_trees_by_node or {}).get(i, tree)
+            leaves = _enumerate_event_leaves(data.event_id, rules, unit, relic, True)
             states = frontier(states + [(s + ds, g + dg) for s, g in states
                                         for ds, dg, required in leaves if g >= required])
         if n.block_type == env.BlockType.SHOP:
@@ -86,9 +87,10 @@ def route_count(graph, starts):
     return sum(counts[i] for i in starts)
 
 
-def trace_opening(seed, kind):
+def trace_opening(seed, kind, *, episode=None):
     cfg = MacroSimConfig(guild="saren", difficulty=5, target_score=53000)
-    episode = generate_macro_episode(seed, profile=cfg.build_economy_profile(), config=cfg)
+    if episode is None:
+        episode = generate_macro_episode(seed, profile=cfg.build_economy_profile(), config=cfg)
     policy = _build_policy(kind, cfg.guild, difficulty=5, target_score=53000,
                            lambda_rate=0.0005, gold_bucket_size=500, shop_gold_step=50)
     row = dict(seed=seed, policy=kind, target=policy.target_score, rate=policy.lambda_rate, solves=[])
