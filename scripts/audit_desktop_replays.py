@@ -5,6 +5,7 @@ from pathlib import Path
 from statistics import mean, median
 
 from labyrinth_nn.catalog.schema import FeatureCatalog
+from labyrinth_nn.env.run_env import MapReplayEpisode
 from labyrinth_nn.planning.route_dp import BlockType
 from labyrinth_nn.planning.scoring import ScoreCounts, compute_final_score
 
@@ -32,18 +33,6 @@ def ledger_counts(entries):
     )
 
 
-def early_balance(entries):
-    """Candidate evidence only. Never substitute it for a missing opening balance."""
-    for e in entries:
-        if e['kind'] == 'BALANCE':
-            if not (e['balanceUncertain'] or e['estimated'] or e['uncertain']):
-                return e['balanceAfter']
-            break
-        if e['kind'] in ('BATTLE_WIN', 'PURCHASE', 'REFRESH', 'EVENT_CHOICE', 'BATTLE_PAYOUT') or e.get('goldDelta'):
-            break
-    return None
-
-
 def audit(rows, catalog):
     totals = Counter()
     scores = []
@@ -53,12 +42,27 @@ def audit(rows, catalog):
         samples = row['battle_samples']
         quests = {(n['area'], n['quest_id']) for n in row['allNodes']
                   if n.get('quest_id') and n['block_type'] in (BlockType.NORMAL_BATTLE, BlockType.EX_BATTLE, BlockType.BOSS)}
-        early = early_balance(entries)
+        episode = MapReplayEpisode.from_dict(row)
+        known = episode.initial_gold_known
+        attempts = episode.desktop_attempts or ()
+        totals['known_gold'] += known
+        totals['maps_linked'] += bool(attempts)
+        totals['maps_linked_known_gold'] += bool(attempts) and known
+        totals['unlinked'] += len(samples) - len(attempts)
+        for a in attempts:
+            sample = episode.recorded_sample(a.block_id, a.sample_id, a.round_id, a.teams, event=a.event)
+            if sample is None:
+                raise ValueError('attempt lookup failed')
+            totals['linked_event' if a.event else 'linked_map'] += 1
+            totals['linked_multi'] += len(a.teams) > 1
+            totals['linked_teams'] += len(a.teams)
+            if known and not a.event:
+                totals['map_with_gold'] += 1
+                totals['map_with_gold_locked'] += sample.db_version == catalog.db_version
         locked = bool(samples) and all(s['db_version'] == catalog.db_version for s in samples)
         totals['maps'] += 1
         totals['with_ledger'] += bool(entries)
         totals['opening_gold'] += row['initial_state'].get('initial_gold') is not None
-        totals['early_balance'] += early is not None
         totals['with_samples'] += bool(samples)
         totals['samples'] += len(samples)
         for s in samples:
@@ -82,9 +86,9 @@ def audit(rows, catalog):
         if row['end_reason'] == 'CLEARED':
             scores.append(score)
             totals['cleared_exact'] += delta == 0
-            totals['cleared_early_balance'] += early is not None
+            totals['cleared_known_gold'] += known
             totals['cleared_locked_samples'] += locked
-            totals['cleared_early_and_locked'] += early is not None and locked
+            totals['cleared_known_and_locked'] += known and locked
     summary = dict(totals=totals, ledger_minus_settled=deltas)
     if scores:
         summary['cleared'] = dict(n=len(scores), minimum=min(scores), maximum=max(scores),

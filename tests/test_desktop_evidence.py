@@ -1,0 +1,82 @@
+"""Desktop export contract. Fixtures contain no player records."""
+import unittest
+from copy import deepcopy
+
+from labyrinth_nn.env.run_env import MapReplayEpisode, ReplayContext, run_episode
+
+
+def export():
+    return dict(
+        episode_id='fixture', difficulty=5, initial_state=dict(initial_gold=None, guild_id=3),
+        allNodes=[dict(block_id=1, area=1, column=1, row=1, block_type=1),
+                  dict(block_id=2, area=1, column=2, row=1, block_type=2)],
+        ledger_entries=[
+            dict(kind='OPENING', balanceAfter=1000, estimated=True, timestampMillis=1),
+            dict(kind='BALANCE', blockId=1, balanceAfter=2000, timestampMillis=2,
+                 txKey='map-ocr:1', estimated=False, balanceUncertain=False, uncertain=False),
+            dict(kind='BATTLE_ATTEMPT', itemId='s', area=1, blockId=2, outcome='0',
+                 encounterKey='win:2', txKey='win:2:attempt:s', timestampMillis=3)],
+        battle_samples=[dict(sample_id='s', round_id='r', area=1, guild_id=3, difficulty=5,
+                             bucket='normal', source='live', quest_id=0, canonical_wave_sig='',
+                             submitted_teams=[[1], [2]], team_unit_ids=[2], owned_unit_ids=[1, 2],
+                             owned_unit_count=2, owned_role_counts=[], owned_talent_counts=[],
+                             relic_ids=[], mark_stacks=[], mean_damage_ratio=0, outcome_counts=[1, 0, 0],
+                             runs=[dict(seed=1, result=0, outcome_class=0, battle_frames=0,
+                                        limit_time=90, elapsed_sec=None, rem_time_ratio=0,
+                                        total_damage=0, damage_ratio=0)])],
+        battle_team_attempts=[dict(sampleId='s', roundId='r', teamIndex=i, teamUnitIds=[i])
+                              for i in (1, 2)])
+
+
+class DesktopEvidenceTests(unittest.TestCase):
+    def test_anchor_and_conflict(self):
+        row = export()
+        episode = MapReplayEpisode.from_dict(row)
+        self.assertEqual(episode.initial_state.gold, 2000)
+        self.assertTrue(episode.initial_gold_known)
+        self.assertIsNone(row['initial_state']['initial_gold'])
+        row['initial_state']['initial_gold'] = 0
+        with self.assertRaisesRegex(ValueError, 'conflicting'):
+            MapReplayEpisode.from_dict(row)
+        row['ledger_entries'] = []
+        self.assertTrue(MapReplayEpisode.from_dict(row).initial_gold_known)
+
+    def test_no_late_or_uncertain_balance(self):
+        for change in ({'estimated': True}, {'blockId': 2}, {'timestampMillis': 0}, {'balanceUncertain': True}, {}):
+            row = export()
+            row['ledger_entries'][1].update(change)
+            if not change:
+                row['ledger_entries'].insert(1, dict(kind='NODE_ENTERED'))
+            episode = MapReplayEpisode.from_dict(row)
+            self.assertFalse(episode.initial_gold_known)
+            with self.assertRaisesRegex(ValueError, 'opening balance'):
+                run_episode(episode, None)
+
+    def test_action_identity(self):
+        row = export()
+        episode = MapReplayEpisode.from_dict(row)
+        lookup = episode.recorded_sample
+        self.assertIs(lookup(2, 's', 'r', [[1], [2]]), episode.battle_samples[0])
+        self.assertIsNone(lookup(2, 's', 'r', [[2], [1]]))
+        self.assertIsNone(lookup(2, 's', 'retry', [[1], [2]]))
+        self.assertIsNone(lookup(1, 's', 'r', [[1], [2]]))
+        self.assertEqual(ReplayContext(episode, None, None, None, None, {}, {}).matching_runs(
+            episode.nodes[1], episode.initial_state), [])
+        row['allNodes'][1]['block_type'] = 5
+        row['ledger_entries'][-1].update(encounterKey='win:2:event:1', txKey='win:2:event:1:attempt:s')
+        lookup = MapReplayEpisode.from_dict(row).recorded_sample
+        self.assertIsNone(lookup(2, 's', 'r', [[1], [2]]))
+        self.assertIsNotNone(lookup(2, 's', 'r', [[1], [2]], event=True))
+
+    def test_reject_ambiguous_or_inconsistent_links(self):
+        for field, change in [('ledger_entries', {'area': 2}), ('battle_samples', {'quest_id': 7}),
+                              ('battle_team_attempts', {'teamIndex': 1}), ('ledger_entries', None),
+                              ('battle_samples', None), ('battle_samples', {'owned_unit_ids': [1, 3]})]:
+            row = export()
+            if change is None:
+                row[field].append(deepcopy(row[field][-1]))
+            else:
+                row[field][-1].update(change)
+            if 'quest_id' in (change or {}):
+                row['allNodes'][1]['quest_id'] = 8
+            self.assertEqual(MapReplayEpisode.from_dict(row).desktop_attempts, ())

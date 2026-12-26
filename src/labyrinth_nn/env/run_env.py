@@ -21,6 +21,7 @@ from typing import Protocol
 
 from labyrinth_nn.catalog.schema import FeatureCatalog, ScoreSettings
 from labyrinth_nn.data.sample_schema import BattleSample, OUTCOME_WIN
+from labyrinth_nn.env.desktop import DesktopAttempt, linked_attempts, opening_balance
 from labyrinth_nn.planning.economy import (
     DEFAULT_MACRO_ECONOMY,
     MacroEconomyProfile,
@@ -161,10 +162,18 @@ class MapReplayEpisode:
     guild_bonuses_applied: bool = False
     # Keep missing replay balances distinguishable from explicit zero in the numeric planner.
     initial_gold_known: bool = False
+    desktop_attempts: tuple[DesktopAttempt, ...] | None = None
 
     def __post_init__(self):
         if not isinstance(self.guild_bonuses_applied, bool):
             raise ValueError("guild_bonuses_applied must be a boolean")
+
+    def recorded_sample(self, block_id, sample_id, round_id, teams, *, event=False) -> BattleSample | None:
+        """Resolve a recorded action only, including retry identity and ordered submissions."""
+        attempt = DesktopAttempt(block_id, event, sample_id, round_id, tuple(map(tuple, teams)))
+        if attempt in (self.desktop_attempts or ()):
+            return next(s for s in self.battle_samples if s.sample_id == sample_id)
+        return None
 
     @classmethod
     def from_dict(cls, payload: dict, **overrides) -> MapReplayEpisode:
@@ -183,6 +192,14 @@ class MapReplayEpisode:
             nodes.append(MapNode(int(ident), int(r["area"]), int(r["column"]), int(r["row"]), int(kind),
                                  quest if quest > 0 else None, tuple(map(int, edges)), last in (True, "true", "1")))
         initial = data.get("initial_state", {})
+        attempts = None
+        if "allNodes" in data and "ledger_entries" in data and "episode_id" in data:
+            attempts = tuple(linked_attempts(data))
+            balance = opening_balance(data)
+            if balance is not None:
+                if initial.get("initial_gold") not in (None, balance):
+                    raise ValueError("conflicting Desktop opening and HUD balances")
+                initial = {**initial, "initial_gold": balance}
         counts = data.get("initial_counts")
         if counts is not None:
             counts = _dataclass_kwargs(ScoreCounts, counts)
@@ -204,7 +221,8 @@ class MapReplayEpisode:
         kwargs = dict(nodes=tuple(nodes), episode_id=str(data.get("episode_id", data.get("enter_id", data.get("enterId", "")))),
                       difficulty=int(data.get("difficulty", initial.get("difficulty", 5))),
                       initial_state=_opening_state(initial), initial_counts=ScoreCounts(**counts) if counts is not None else None,
-                      initial_gold_known="gold" in initial or initial.get("initial_gold") is not None,
+                      initial_gold_known=initial.get("gold") is not None or initial.get("initial_gold") is not None,
+                      desktop_attempts=attempts,
                       node_data={int(k): _node_data(v) for k, v in data.get("node_data", {}).items()},
                       outcome_specs=specs, event_tree=events, restart_time_sec=float(data.get("restart_time_sec", 1)),
                       max_refreshes=data.get("max_refreshes"),
@@ -700,6 +718,10 @@ class ReplayContext:
                           kind == BlockType.BOSS, self.defaults[node.block_id].expected_time_sec)
 
     def matching_runs(self, node, state):
+        # Desktop attempts describe a particular submitted team. Route-only decisions
+        # do not supply a team or retry identity and cannot consume those outcomes.
+        if self.episode.desktop_attempts is not None:
+            return []
         # A counterfactual inventory must not inherit another roster's observed wins.
         return [run for s in self.episode.battle_samples
                 if (s.quest_id == node.quest_id and s.area == node.area and s.difficulty == state.difficulty
@@ -2835,6 +2857,8 @@ def run_episode(episode: MapReplayEpisode, policy: ReplayPolicy, settings: Score
                 *, seed: int = 0, catalog: FeatureCatalog | None = None,
                 truth_estimator: BattlePassEstimator | None = None,
                 economy_profile: MacroEconomyProfile | None = None) -> EpisodeOutcome:
+    if episode.desktop_attempts is not None and not episode.initial_gold_known:
+        raise ValueError("Desktop replay has no confirmed opening balance")
     graph = build_route_graph(episode.nodes)
     if episode.restart_time_sec < 0:
         raise ValueError("negative restart duration")
