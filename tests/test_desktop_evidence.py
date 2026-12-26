@@ -139,3 +139,34 @@ class FrozenPwinTests(unittest.TestCase):
         self.assertEqual(metrics['bias'][1:], [-.5, .75])
         self.assertAlmostEqual(metrics['brier'][0], (2*.25 + .75**2)/3)
         self.assertEqual(metrics['brier'][1:], [.25, .75**2])
+
+
+class ActionAuditTests(unittest.TestCase):
+    def test_only_pre_entry_inventory_and_no_team_or_label_in_context(self):
+        from dataclasses import replace
+        from scripts.frozen_action_audit import at_entry, blind
+        row = export()
+        row['ledger_entries'][1:1] = [dict(kind='UNIT', itemId='1001'), dict(kind='RELIC', itemId='7'),
+                                      dict(kind='NODE_ENTERED', blockId=2), dict(kind='UNIT', itemId='1002')]
+        snapshot = at_entry(row)[2]
+        self.assertEqual(snapshot, ({100101}, [7]))
+        sample = replace(MapReplayEpisode.from_dict(row).battle_samples[0], owned_unit_ids=[100101],
+                         owned_unit_count=1, team_unit_ids=[100101], relic_ids=[7])
+        ctx = blind(sample, snapshot)
+        self.assertEqual(ctx.team_unit_ids, [])
+        self.assertEqual(ctx.runs, [])
+        self.assertEqual(ctx, blind(replace(sample, team_unit_ids=[], runs=[], sample_id='other',
+                                            mean_damage_ratio=.8, mean_win_rem_time=.7), snapshot))
+        self.assertIsNone(blind(sample, ({100101, 100201}, [7])))
+        self.assertIsNone(blind(sample, None))
+        row['ledger_entries'].insert(1, dict(kind='UNIT', itemId=None))
+        self.assertNotIn(2, at_entry(row))
+
+    def test_order_is_required_even_when_all_members_match(self):
+        from scripts.frozen_action_audit import compare
+        result = dict(ranked=[dict(team_unit_ids=[1, 2, 3, 4, 5]), dict(team_unit_ids=[1, 2, 3, 4, 6])])
+        match = compare(result, [2, 1, 3, 4, 5])
+        self.assertEqual((match['top_exact'], match['top_members'], match['pool_exact']), (0, 1, 0))
+        match = compare(result, [1, 2, 3, 4, 6])
+        self.assertEqual((match['top_exact'], match['pool_exact']), (0, 1))
+        self.assertEqual(compare(result, [1, 2, 3, 4, 5])['top_exact'], 1)

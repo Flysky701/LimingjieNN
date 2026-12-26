@@ -39,7 +39,7 @@ def summary(groups):
     return result
 
 
-def evaluate(groups, pack):
+def load_checked(pack):
     import numpy as np
     import onnxruntime as ort
 
@@ -80,6 +80,14 @@ def evaluate(groups, pack):
                 error = max(error, float(np.abs(out[k].astype(float) - ref).max()))
     if error >= 1e-4:
         raise ValueError('R3 golden mismatch')
+    return sessions, cal, forward, error
+
+
+def evaluate(groups, pack):
+    import numpy as np
+    import onnxruntime as ort
+
+    _, cal, forward, error = load_checked(pack)
     scored = []
     for group in groups:
         scored.append([])
