@@ -35,7 +35,7 @@ def ledger_counts(entries):
     )
 
 
-def pwin_coverage(row, episode, catalog, vocab):
+def pwin_coverage(row, episode, catalog, vocab, *, selected=None):
     """Count first recorded map actions with complete R3 vocabulary, per episode."""
     counts = Counter()
     if not episode.initial_gold_known:
@@ -73,6 +73,8 @@ def pwin_coverage(row, episode, catalog, vocab):
         counts['complete_first'] += 1
         counts['complete_nonwins'] += s.runs[0].result != 0
         counts['masked_gold'] += not features['gold_known']
+        if selected is not None:
+            selected.append((features, s.bucket, int(s.runs[0].result == 0)))
     for name in ('single', 'single_nonwins', 'complete_first', 'complete_nonwins'):
         counts[name + '_episodes'] = int(bool(counts[name]))
     return counts

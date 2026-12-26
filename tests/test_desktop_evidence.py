@@ -104,9 +104,38 @@ class DesktopEvidenceTests(unittest.TestCase):
         row['ledger_entries'].append(dict(row['ledger_entries'][-1], itemId='retry', txKey='win:2:attempt:retry'))
         row['battle_samples'].append(dict(sample, sample_id='retry'))
         row['battle_team_attempts'].append(dict(row['battle_team_attempts'][0], sampleId='retry'))
+        from scripts.audit_desktop_replays import build_vocab_maps, pwin_coverage
+        selected = []
+        pwin_coverage(row, MapReplayEpisode.from_dict(row), catalog, build_vocab_maps(catalog),
+                      selected=selected)
+        self.assertEqual(len(selected), 1)
+        features, bucket, label = selected[0]
+        self.assertEqual((bucket, label), (q.bucket, 0))
+        self.assertFalse(features['has_outcome_target'])
         counts = audit([row], catalog)['pwin_coverage']
         self.assertEqual((counts['single_nonwins'], counts['single_nonwins_episodes']), (2, 1))
         self.assertEqual((counts['complete_first'], counts['complete_nonwins'], counts['masked_gold']), (1, 1, 1))
         sample['owned_unit_ids'] = [uid, -1]
         sample['owned_unit_count'] = 2
         self.assertEqual(audit([row], catalog)['pwin_coverage']['complete_first'], 0)
+
+
+class FrozenPwinTests(unittest.TestCase):
+    def test_calibration_uses_combined_failure_mass_once(self):
+        from scripts.frozen_desktop_pwin import calibrate
+        cfg = {'buckets': {'robot_ex': dict(temperature=2, bias=0)},
+               'global': dict(temperature=1, bias=0)}
+        self.assertAlmostEqual(calibrate([.8, .05, .15], 'robot_ex', cfg), 2/3)
+        self.assertAlmostEqual(calibrate([.8, .05, .15], 'other_ex', cfg), .8)
+        for bad in ([.5, .1, .1], [float('nan'), .1, .9]):
+            with self.assertRaises(ValueError):
+                calibrate(bad, 'other_ex', cfg)
+
+    def test_sensitivity_removes_whole_episodes(self):
+        from scripts.frozen_desktop_pwin import summary
+        metrics = summary([[(.5, 1), (.5, 1)], [(.75, 0)]])
+        self.assertEqual(metrics['wins'], 2)
+        self.assertEqual(metrics['actions'], 3)
+        self.assertEqual(metrics['bias'][1:], [-.5, .75])
+        self.assertAlmostEqual(metrics['brier'][0], (2*.25 + .75**2)/3)
+        self.assertEqual(metrics['brier'][1:], [.25, .75**2])
