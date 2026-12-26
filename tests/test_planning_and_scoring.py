@@ -436,6 +436,49 @@ class ReplayTests(unittest.TestCase):
                          (91, 3, [7], [1, 0, 0]))
         self.assertEqual(parsed.runs, [SingleRunResult(13, 0, 0, 420, 90, 7, .9, 50, 1, [0])])
 
+    def test_desktop_opening_matches_live_sample_without_game_clock(self):
+        # Desktop exports character strings in the opening ledger and unit integers in battles.
+        opening = dict(difficulty=5, initial_character_ids=["1234", "1183", "1807"],
+                       initial_relic_ids=[40003], initial_gold=2000, has_enhance_node_21=True)
+        sample = BattleSample(sample_id="s", round_id="r", source="live", db_version="", quest_id=91,
+                              canonical_wave_sig="w", bucket="EX", area=5, difficulty=5, guild_id=3,
+                              team_unit_ids=[123401], owned_unit_ids=[123401, 180701], owned_unit_count=2,
+                              owned_role_counts=[0]*8, owned_talent_counts=[0]*5, relic_ids=[40003],
+                              mark_stacks=[0]*5, alpha_rupee=2000, outcome_counts=[1, 0, 0],
+                              runs=[SingleRunResult(-1, 0, 0, None, 90, None, None, 50, 1)])
+        payload = dict(episode_id="test", initial_state=opening, difficulty=5,
+                       allNodes=[dict(block_id=1, block_type=int(B.EX_BATTLE), area=5, column=1,
+                                      row=0, quest_id=91, next_block_ids=[], is_area_last_point=True)],
+                       battle_samples=[dict(sample.to_dict(), time_source="wall_clock", real_elapsed_sec=99)])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "replays.jsonl"
+            path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+            episode, = load_replays(path)
+        self.assertTrue(episode.initial_gold_known)
+        self.assertEqual(episode.initial_state, PlanningState(gold=2000, owned_unit_ids={123401, 180701},
+                                                             relic_ids=(40003,)))
+        outcome = run_episode(episode, PathBReplayPolicy())
+        self.assertEqual(outcome.status, "clear")
+        self.assertEqual((outcome.counts.units, outcome.counts.relics), (2, 1))
+        self.assertEqual(outcome.elapsed_sec, 30)  # default game-time prior, never the wall clock
+
+    def test_desktop_opening_aliases_and_conflicts(self):
+        def parse(**state):
+            return MapReplayEpisode.from_dict(dict(allNodes=[], initial_state=state))
+
+        fields = dict(initial_character_ids=["1001"], initial_relic_ids=[44, 45], initial_gold=0)
+        mixed = parse(**fields, owned_unit_ids=[100101], relic_ids=[45, 44], gold=0)
+        self.assertTrue(mixed.initial_gold_known)
+        self.assertEqual(mixed.initial_state.relic_ids, (45, 44))
+        self.assertFalse(parse(initial_character_ids=[], initial_relic_ids=[], initial_gold=None).initial_gold_known)
+        self.assertEqual(parse(gold=1500, initial_gold=None).initial_state.gold, 1500)
+        for key, value in (("owned_unit_ids", []), ("relic_ids", [44]), ("gold", 1)):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "conflicting.*" + key):
+                parse(**fields, **{key: value})
+        for bad in (dict(initial_character_ids=["abc"]), dict(initial_gold=True), dict(initial_relic_ids=None)):
+            with self.assertRaises(ValueError):
+                parse(**bad)
+
     def test_older_minimal_replay_json_uses_defaults(self):
         payload = {"data": {"enter_id": 7, "map_list": [
             {"block_id": 1, "block_type": int(B.START), "area": 1, "column": 1, "row": 0},

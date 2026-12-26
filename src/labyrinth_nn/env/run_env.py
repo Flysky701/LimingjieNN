@@ -77,6 +77,52 @@ def _dataclass_kwargs(cls, raw):
     return {key: value for key, value in raw.items() if key in init_fields}
 
 
+# LimingjieDesktop canonicalLabyrinthRoleId + labyrinthCharacterIdToUnitId.
+_COMBINED_ROLES = {
+    1183: 1807, 1184: 1807, 1204: 1808, 1205: 1808, 1206: 1808,
+    1217: 1809, 1218: 1809, 1243: 1810, 1244: 1810, 1281: 1811, 1282: 1811,
+}
+
+
+def _desktop_unit_id(value):
+    if not isinstance(value, str) or not value.isascii() or not value.isdecimal():
+        raise ValueError("invalid initial_character_ids entry")
+    role = int(value)
+    if role <= 0:
+        raise ValueError("invalid initial_character_ids entry")
+    return _COMBINED_ROLES.get(role, role) * 100 + 1
+
+
+def _opening_state(raw):
+    initial = _dataclass_kwargs(PlanningState, raw)
+    for alias, key in (("initial_character_ids", "owned_unit_ids"), ("initial_relic_ids", "relic_ids")):
+        if alias not in raw:
+            continue
+        ids = raw[alias]
+        if not isinstance(ids, list):
+            raise ValueError(f"{alias} must be a list")
+        if alias == "initial_character_ids":
+            ids = frozenset(map(_desktop_unit_id, ids))
+        elif any(type(i) is not int for i in ids):
+            raise ValueError("invalid initial_relic_ids entry")
+        normalize = frozenset if key == "owned_unit_ids" else sorted
+        if key in initial and normalize(initial[key]) != normalize(ids):
+            raise ValueError(f"conflicting initial_state fields: {key} and {alias}")
+        initial.setdefault(key, ids)
+
+    # A null Desktop balance means uncertain or unavailable, not an observed zero.
+    gold = raw.get("initial_gold")
+    if gold is not None:
+        if type(gold) is not int or gold < 0:
+            raise ValueError("invalid initial_gold")
+        if "gold" in initial and initial["gold"] != gold:
+            raise ValueError("conflicting initial_state fields: gold and initial_gold")
+        initial["gold"] = gold
+    initial["remaining_battles"] = tuple(BattleExam(**_dataclass_kwargs(BattleExam, e))
+                                         for e in initial.get("remaining_battles", ()))
+    return PlanningState(**initial)
+
+
 def _item(raw):
     return ShopItem(raw) if isinstance(raw, str) else ShopItem(**_dataclass_kwargs(ShopItem, raw))
 
@@ -113,6 +159,8 @@ class MapReplayEpisode:
     max_refreshes: int | None = None
     economy_profile: MacroEconomyProfile | None = None
     guild_bonuses_applied: bool = False
+    # Keep missing replay balances distinguishable from explicit zero in the numeric planner.
+    initial_gold_known: bool = False
 
     def __post_init__(self):
         if not isinstance(self.guild_bonuses_applied, bool):
@@ -134,9 +182,7 @@ class MapReplayEpisode:
             last = r.get("IsAreaLastPoint", r.get("isAreaLastPoint", r.get("is_area_last_point", False)))
             nodes.append(MapNode(int(ident), int(r["area"]), int(r["column"]), int(r["row"]), int(kind),
                                  quest if quest > 0 else None, tuple(map(int, edges)), last in (True, "true", "1")))
-        initial = _dataclass_kwargs(PlanningState, data.get("initial_state", {}))
-        initial["remaining_battles"] = tuple(BattleExam(**_dataclass_kwargs(BattleExam, e))
-                                             for e in initial.get("remaining_battles", ()))
+        initial = data.get("initial_state", {})
         counts = data.get("initial_counts")
         if counts is not None:
             counts = _dataclass_kwargs(ScoreCounts, counts)
@@ -157,7 +203,8 @@ class MapReplayEpisode:
             raise ValueError("guild_bonuses_applied must be a boolean")
         kwargs = dict(nodes=tuple(nodes), episode_id=str(data.get("episode_id", data.get("enter_id", data.get("enterId", "")))),
                       difficulty=int(data.get("difficulty", initial.get("difficulty", 5))),
-                      initial_state=PlanningState(**initial), initial_counts=ScoreCounts(**counts) if counts is not None else None,
+                      initial_state=_opening_state(initial), initial_counts=ScoreCounts(**counts) if counts is not None else None,
+                      initial_gold_known="gold" in initial or initial.get("initial_gold") is not None,
                       node_data={int(k): _node_data(v) for k, v in data.get("node_data", {}).items()},
                       outcome_specs=specs, event_tree=events, restart_time_sec=float(data.get("restart_time_sec", 1)),
                       max_refreshes=data.get("max_refreshes"),
@@ -682,9 +729,10 @@ class ReplayContext:
             return spec
         runs = self.matching_runs(node, state)
         if runs:
-            wins = [r.elapsed_sec for r in runs if r.outcome_class == OUTCOME_WIN]
-            losses = [r.elapsed_sec for r in runs if r.outcome_class != OUTCOME_WIN]
-            return replace(spec, win_prob=len(wins) / len(runs),
+            # Desktop wall-clock samples still carry outcomes, but no game-time observation.
+            wins = [r.elapsed_sec for r in runs if r.outcome_class == OUTCOME_WIN and r.elapsed_sec is not None]
+            losses = [r.elapsed_sec for r in runs if r.outcome_class != OUTCOME_WIN and r.elapsed_sec is not None]
+            return replace(spec, win_prob=sum(r.outcome_class == OUTCOME_WIN for r in runs) / len(runs),
                            expected_time_sec=fsum(wins) / len(wins) if wins else spec.expected_time_sec,
                            fail_time_sec=fsum(losses) / len(losses) if losses else spec.expected_time_sec)
         return replace(spec, win_prob=estimator.estimate(state, self.exam(node, state)).mean_prob)
