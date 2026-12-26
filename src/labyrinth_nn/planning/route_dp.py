@@ -7,10 +7,15 @@ from dataclasses import dataclass, replace
 from enum import IntEnum
 from functools import cache
 from graphlib import CycleError, TopologicalSorter
+import inspect
 from math import fsum, gcd, isclose, isfinite
+from typing import TYPE_CHECKING
 
 from labyrinth_nn.catalog.schema import ScoreSettings
 from .scoring import ScoreCounts, base_score, scale_pts, score_gcd
+
+if TYPE_CHECKING:
+    from .economy import MacroEconomyProfile
 
 
 class BlockType(IntEnum):
@@ -120,10 +125,10 @@ def build_route_graph(nodes: Iterable[MapNode]) -> RouteGraph:
     return RouteGraph(by_id, children, starts[floors[0]], order, ends, clear_ends)
 
 
-def node_score_counts(node: MapNode, area_end: bool) -> ScoreCounts:
+def node_score_counts(node: MapNode, area_end: bool, *, include_start_block: bool = True) -> ScoreCounts:
     """Known default collections assume a new role on LINK and one relic on RELIC."""
     kind = node.block_type
-    if kind in (BlockType.CLEAR, BlockType.UNKNOWN):
+    if kind in (BlockType.CLEAR, BlockType.UNKNOWN) or (not include_start_block and kind == BlockType.START):
         return ScoreCounts()
     return ScoreCounts((node.area,) if area_end else (), (node.area,),
                        int(kind == BlockType.LINK), int(kind == BlockType.RELIC),
@@ -136,8 +141,23 @@ def default_node_outcome_specs(nodes: Iterable[MapNode] | RouteGraph, settings: 
                                times_sec: Mapping[int, float] | None = None,
                                reward_units: Mapping[int, int] | None = None,
                                reward_relics: Mapping[int, int] | None = None,
-                               only_ids: Iterable[int] | None = None) -> dict[int, NodeOutcomeSpec]:
+                               only_ids: Iterable[int] | None = None,
+                               economy_profile: MacroEconomyProfile | None = None) -> dict[int, NodeOutcomeSpec]:
     graph = nodes if isinstance(nodes, RouteGraph) else build_route_graph(nodes)
+    if economy_profile is not None:
+        from .economy import build_macro_outcome_specs
+
+        return build_macro_outcome_specs(
+            graph,
+            settings,
+            difficulty,
+            economy_profile,
+            win_probs=win_probs,
+            elapsed_secs=times_sec,
+            reward_units=reward_units,
+            reward_relics=reward_relics,
+            only_ids=only_ids,
+        )
     specs = {}
     for i in graph.nodes if only_ids is None else only_ids:
         node = graph.nodes[i]
@@ -181,15 +201,44 @@ class RouteDPResult:
 
 @dataclass(frozen=True)
 class WalletOutcome:
-    """Joint incremental collection and wallet after a shop/event, conditional on node success."""
+    """Joint incremental collection and wallet after a shop/event, conditional on node success.
+
+    Optional ``inventory_key`` carries a hashable custom inventory summary (e.g. relevant named
+    unit/relic IDs and discount-relic state) across transitions when ``solve_route_dp`` is run
+    with ``initial_inventory_key`` or when any outcome sets a non-None ``inventory_key``.
+    Leaving ``inventory_key=None`` preserves the incoming ``inventory_key`` unchanged.
+    Setting ``revive_granted=True`` grants a non-boss revive charge on exit (e.g. when a node
+    newly acquires relic 50002) if no revive charge was already spent on that node.
+    """
     extra_base_pts: int
     gold_after: int
     probability: float
     elapsed_sec: float = 0.0
+    inventory_key: object = None
+    revive_granted: bool = False
 
 
-# Node, score after its direct reward, carried hundredth, charge and post-node gold.
-WalletModel = Callable[[MapNode, int, int, bool, int], Sequence[WalletOutcome]]
+# Node, score after its direct reward, carried hundredth, charge, post-node gold (and optional inventory_key).
+WalletModel = Callable[..., Sequence[WalletOutcome]]
+
+
+def _wallet_model_inventory_arity(fn: WalletModel) -> tuple[bool, bool]:
+    """Return ``(accepts_6th_positional, requires_6th_positional)`` for a wallet callback."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False, False
+    positional = 0
+    required_positional = 0
+    has_varargs = False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_POSITIONAL:
+            has_varargs = True
+        elif param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
+            positional += 1
+            if param.default is inspect.Parameter.empty:
+                required_positional += 1
+    return (has_varargs or positional >= 6), (required_positional >= 6)
 
 
 @dataclass(frozen=True)
@@ -206,7 +255,10 @@ def solve_route_dp(nodes: Iterable[MapNode] | RouteGraph, settings: ScoreSetting
                    target_score: int = 0, lambda_rate: float = 0.0,
                    revive_available: bool = False, *, confirmed_pts: int = 0,
                    score_remainder: int = 0, start_node_ids: Iterable[int] | None = None,
-                   wallet_model: WalletModel | None = None, initial_gold: int = 0) -> RouteDPResult:
+                   wallet_model: WalletModel | None = None, initial_gold: int = 0,
+                   gold_bucket_size: int = 1,
+                   economy_profile: MacroEconomyProfile | None = None,
+                   initial_inventory_key: object = None) -> RouteDPResult:
     """Reverse-topological Bellman DP on reachable buckets, then forward probability propagation.
 
     Wipes settle at zero. A prevented defeat spends the charge and retries the same battle
@@ -214,14 +266,30 @@ def solve_route_dp(nodes: Iterable[MapNode] | RouteGraph, settings: ScoreSetting
     score_remainder is the carried hundredth of a point from a partial official settlement.
     The optional replay wallet model carries a fourth key (coins) when shop/event rewards
     depend on the path's spending history. It is absent from ordinary three-key policies.
+    When ``initial_inventory_key`` is not None or any ``WalletOutcome`` sets a non-None
+    ``inventory_key``, a fifth key (inventory_key) is tracked through states and policy keys;
+    leaving ``WalletOutcome.inventory_key=None`` preserves the incoming inventory key.
+    When wallet_model is provided and gold_bucket_size > 1, initial gold and carried post-node
+    wallets are conservatively floor-quantized to multiples of gold_bucket_size; callers must
+    NOT rely on a floor-quantized hard_upper_bound alone to certify target impossibility.
     """
     if lambda_rate < 0 or not isfinite(lambda_rate) or not 0 <= score_remainder < 100:
         raise ValueError("invalid time price or partial score remainder")
+    if isinstance(gold_bucket_size, bool) or not isinstance(gold_bucket_size, int) or gold_bucket_size < 1:
+        raise ValueError("gold_bucket_size must be an integer >= 1")
+    if wallet_model is not None and initial_gold < 0:
+        raise ValueError("initial_gold must be nonnegative")
+    if wallet_model is not None and initial_inventory_key is not None:
+        hash(initial_inventory_key)
     graph = nodes if isinstance(nodes, RouteGraph) else build_route_graph(nodes)
     specs = dict(outcome_specs or {})
     if specs.keys() - graph.nodes.keys():
         raise ValueError("outcome spec references an unknown block")
-    specs.update(default_node_outcome_specs(graph, settings, difficulty, only_ids=graph.nodes.keys() - specs.keys()))
+    missing_ids = graph.nodes.keys() - specs.keys()
+    if missing_ids:
+        specs.update(default_node_outcome_specs(
+            graph, settings, difficulty, only_ids=missing_ids, economy_profile=economy_profile,
+        ))
     starts = graph.starts if start_node_ids is None else tuple(start_node_ids)
     if not starts or any(i not in graph.nodes for i in starts):
         raise ValueError("supply at least one valid entry block")
@@ -248,6 +316,15 @@ def solve_route_dp(nodes: Iterable[MapNode] | RouteGraph, settings: ScoreSetting
     def points(bucket):
         return (bucket * ticks + offset) // 100
 
+    def canonical_gold(wallet: int) -> int:
+        if wallet_model is None:
+            return 0
+        if wallet < 0:
+            raise ValueError("invalid conditional wallet reward")
+        if gold_bucket_size == 1:
+            return wallet
+        return (wallet // gold_bucket_size) * gold_bucket_size
+
     @cache
     def battle_steps(i, charge):
         spec = specs[i]
@@ -263,104 +340,409 @@ def solve_route_dp(nodes: Iterable[MapNode] | RouteGraph, settings: ScoreSetting
                  for reward, prob in rewards[i]]
         return steps, (1 - p) ** (2 if retry else 1), time
 
-    @cache
-    def transitions(i, bucket, charge, gold):
-        steps, wipe, time = battle_steps(i, charge)
-        if wallet_model is None:
-            return [(bucket + d, c, 0, p) for d, c, p in steps], wipe, time
-        extended = []
-        wallet = gold + specs[i].gold_delta
-        for delta, remaining, prob in steps:
-            b = bucket + delta
-            pts, rem = divmod(b * ticks + offset, 100)
-            outcomes = wallet_model(graph.nodes[i], pts, rem, remaining, wallet)
-            if not isclose(fsum(o.probability for o in outcomes), 1.0, abs_tol=1e-12):
-                raise ValueError("wallet rewards must have unit probability mass")
-            for o in outcomes:
-                extra, residue = divmod(o.extra_base_pts * rate, ticks)
-                if residue or o.gold_after < 0 or o.elapsed_sec < 0 or not 0 <= o.probability <= 1:
-                    raise ValueError("invalid conditional wallet reward")
-                if o.probability:
-                    mass = prob * o.probability
-                    extended.append((b + extra, remaining, o.gold_after, mass))
-                    time += mass * o.elapsed_sec
-        return extended, wipe, time
+    has_wallet = wallet_model is not None
+    quantize_wallet = has_wallet and gold_bucket_size > 1
+    pass_inv, requires_inv = _wallet_model_inventory_arity(wallet_model) if has_wallet else (False, False)
+    nodes_by_id = graph.nodes
+    start_gold = canonical_gold(initial_gold)
+    clear_ends = graph.clear_ends
+    use_target = target_score > 0
 
-    def key(metrics):
-        objective = metrics.hit - lambda_rate * metrics.time if target_score > 0 else metrics.score
-        return objective, metrics.score, metrics.clear, -metrics.time
+    def _run_dp(track_inv: bool) -> RouteDPResult | None:
+        policy = {}
+        entries_at = defaultdict(set)
+        initial = (
+            (initial_bucket, revive_available, start_gold, initial_inventory_key)
+            if track_inv
+            else (initial_bucket, revive_available, start_gold)
+        )
+        for i in starts:
+            entries_at[i].add(initial)
+        trans_at = {}
+        for i in graph.order:
+            # A prefix is reachable under any choice here, before fixing the optimal policy.
+            entry_set = entries_at.pop(i, None)
+            if not entry_set:
+                continue
+            t_map = {}
+            exits = set()
+            exits_add = exits.add
+            bs_false = battle_steps(i, False)
+            bs_true = battle_steps(i, True) if revive_available else None
+            if not has_wallet:
+                for args in entry_set:
+                    bucket, charge, _ = args
+                    if charge:
+                        if bs_true is None:
+                            bs_true = battle_steps(i, True)
+                        steps, wipe, time = bs_true
+                    else:
+                        steps, wipe, time = bs_false
+                    if not steps:
+                        t_map[args] = ([], wipe, time)
+                        continue
+                    if len(steps) == 1:
+                        d, c, p = steps[0]
+                        b2 = bucket + d
+                        t_map[args] = ([(b2, c, 0, p)], wipe, time)
+                        exits_add((b2, c, 0))
+                    else:
+                        out = [(bucket + d, c, 0, p) for d, c, p in steps]
+                        t_map[args] = (out, wipe, time)
+                        for step in out:
+                            exits_add((step[0], step[1], step[2]))
+            elif not track_inv:
+                node_i = nodes_by_id[i]
+                gold_delta_i = specs[i].gold_delta
+                for args in entry_set:
+                    bucket, charge, gold = args
+                    if charge:
+                        if bs_true is None:
+                            bs_true = battle_steps(i, True)
+                        steps, wipe, time = bs_true
+                    else:
+                        steps, wipe, time = bs_false
+                    if not steps:
+                        t_map[args] = ([], wipe, time)
+                        continue
+                    wallet = gold + gold_delta_i
+                    if len(steps) == 1:
+                        delta, remaining, prob = steps[0]
+                        b = bucket + delta
+                        pts, rem = divmod(b * ticks + offset, 100)
+                        outcomes = wallet_model(node_i, pts, rem, remaining, wallet)
+                        if len(outcomes) == 1:
+                            o = outcomes[0]
+                            if o.inventory_key is not None:
+                                return None
+                            op = o.probability
+                            if op != 1.0 and not isclose(op, 1.0, abs_tol=1e-12):
+                                raise ValueError("wallet rewards must have unit probability mass")
+                            extra, residue = divmod(o.extra_base_pts * rate, ticks)
+                            if residue or o.gold_after < 0 or o.elapsed_sec < 0 or not 0 <= op <= 1:
+                                raise ValueError("invalid conditional wallet reward")
+                            mass = prob * op
+                            g_after = (o.gold_after // gold_bucket_size) * gold_bucket_size if quantize_wallet else o.gold_after
+                            b2 = b + extra
+                            after_charge = remaining or (o.revive_granted and not charge)
+                            t_map[args] = ([(b2, after_charge, g_after, mass)], wipe, time + mass * o.elapsed_sec)
+                            exits_add((b2, after_charge, g_after))
+                            continue
+                        if not isclose(fsum(o.probability for o in outcomes), 1.0, abs_tol=1e-12):
+                            raise ValueError("wallet rewards must have unit probability mass")
+                        if not quantize_wallet:
+                            extended = []
+                            for o in outcomes:
+                                if o.inventory_key is not None:
+                                    return None
+                                extra, residue = divmod(o.extra_base_pts * rate, ticks)
+                                if residue or o.gold_after < 0 or o.elapsed_sec < 0 or not 0 <= o.probability <= 1:
+                                    raise ValueError("invalid conditional wallet reward")
+                                if o.probability:
+                                    mass = prob * o.probability
+                                    b2 = b + extra
+                                    after_charge = remaining or (o.revive_granted and not charge)
+                                    extended.append((b2, after_charge, o.gold_after, mass))
+                                    exits_add((b2, after_charge, o.gold_after))
+                                    time += mass * o.elapsed_sec
+                            t_map[args] = (extended, wipe, time)
+                            continue
+                        merged_single: dict[tuple[int, bool, int], list[float]] = defaultdict(list)
+                        for o in outcomes:
+                            if o.inventory_key is not None:
+                                return None
+                            extra, residue = divmod(o.extra_base_pts * rate, ticks)
+                            if residue or o.gold_after < 0 or o.elapsed_sec < 0 or not 0 <= o.probability <= 1:
+                                raise ValueError("invalid conditional wallet reward")
+                            if o.probability:
+                                mass = prob * o.probability
+                                q_gold = (o.gold_after // gold_bucket_size) * gold_bucket_size
+                                after_charge = remaining or (o.revive_granted and not charge)
+                                merged_single[b + extra, after_charge, q_gold].append(mass)
+                                time += mass * o.elapsed_sec
+                        out = [(b2, rem2, g2, fsum(ps)) for (b2, rem2, g2), ps in merged_single.items()]
+                        t_map[args] = (out, wipe, time)
+                        exits.update(merged_single.keys())
+                        continue
 
-    policy = {}
-    entries_at = defaultdict(set)
-    initial = (initial_bucket, revive_available, initial_gold)
-    for i in starts:
-        entries_at[i].add(initial)
-    for i in graph.order:
-        # A prefix is reachable under any choice here, before fixing the optimal policy.
-        exits = {step[:3] for args in entries_at.get(i, ()) for step in transitions(i, *args)[0]}
-        for child in graph.children[i]:
-            entries_at[child].update(exits)
-    values = {}
+                    if not quantize_wallet:
+                        extended = []
+                        for delta, remaining, prob in steps:
+                            b = bucket + delta
+                            pts, rem = divmod(b * ticks + offset, 100)
+                            outcomes = wallet_model(node_i, pts, rem, remaining, wallet)
+                            if not isclose(fsum(o.probability for o in outcomes), 1.0, abs_tol=1e-12):
+                                raise ValueError("wallet rewards must have unit probability mass")
+                            for o in outcomes:
+                                if o.inventory_key is not None:
+                                    return None
+                                extra, residue = divmod(o.extra_base_pts * rate, ticks)
+                                if residue or o.gold_after < 0 or o.elapsed_sec < 0 or not 0 <= o.probability <= 1:
+                                    raise ValueError("invalid conditional wallet reward")
+                                if o.probability:
+                                    mass = prob * o.probability
+                                    b2 = b + extra
+                                    after_charge = remaining or (o.revive_granted and not charge)
+                                    extended.append((b2, after_charge, o.gold_after, mass))
+                                    exits_add((b2, after_charge, o.gold_after))
+                                    time += mass * o.elapsed_sec
+                        t_map[args] = (extended, wipe, time)
+                    else:
+                        merged: dict[tuple[int, bool, int], list[float]] = defaultdict(list)
+                        for delta, remaining, prob in steps:
+                            b = bucket + delta
+                            pts, rem = divmod(b * ticks + offset, 100)
+                            outcomes = wallet_model(node_i, pts, rem, remaining, wallet)
+                            if not isclose(fsum(o.probability for o in outcomes), 1.0, abs_tol=1e-12):
+                                raise ValueError("wallet rewards must have unit probability mass")
+                            for o in outcomes:
+                                if o.inventory_key is not None:
+                                    return None
+                                extra, residue = divmod(o.extra_base_pts * rate, ticks)
+                                if residue or o.gold_after < 0 or o.elapsed_sec < 0 or not 0 <= o.probability <= 1:
+                                    raise ValueError("invalid conditional wallet reward")
+                                if o.probability:
+                                    mass = prob * o.probability
+                                    q_gold = (o.gold_after // gold_bucket_size) * gold_bucket_size
+                                    after_charge = remaining or (o.revive_granted and not charge)
+                                    merged[b + extra, after_charge, q_gold].append(mass)
+                                    time += mass * o.elapsed_sec
+                        out = [(b2, rem2, g2, fsum(probs)) for (b2, rem2, g2), probs in merged.items()]
+                        t_map[args] = (out, wipe, time)
+                        exits.update(merged.keys())
+            else:
+                node_i = nodes_by_id[i]
+                gold_delta_i = specs[i].gold_delta
+                for args in entry_set:
+                    bucket, charge, gold, inv_key = args
+                    if charge:
+                        if bs_true is None:
+                            bs_true = battle_steps(i, True)
+                        steps, wipe, time = bs_true
+                    else:
+                        steps, wipe, time = bs_false
+                    if not steps:
+                        t_map[args] = ([], wipe, time)
+                        continue
+                    wallet = gold + gold_delta_i
+                    if not quantize_wallet:
+                        extended = []
+                        for delta, remaining, prob in steps:
+                            b = bucket + delta
+                            pts, rem = divmod(b * ticks + offset, 100)
+                            outcomes = (
+                                wallet_model(node_i, pts, rem, remaining, wallet, inv_key)
+                                if pass_inv
+                                else wallet_model(node_i, pts, rem, remaining, wallet)
+                            )
+                            if not isclose(fsum(o.probability for o in outcomes), 1.0, abs_tol=1e-12):
+                                raise ValueError("wallet rewards must have unit probability mass")
+                            for o in outcomes:
+                                extra, residue = divmod(o.extra_base_pts * rate, ticks)
+                                if residue or o.gold_after < 0 or o.elapsed_sec < 0 or not 0 <= o.probability <= 1:
+                                    raise ValueError("invalid conditional wallet reward")
+                                if o.probability:
+                                    mass = prob * o.probability
+                                    b2 = b + extra
+                                    next_inv = inv_key if o.inventory_key is None else o.inventory_key
+                                    after_charge = remaining or (o.revive_granted and not charge)
+                                    extended.append((b2, after_charge, o.gold_after, next_inv, mass))
+                                    exits_add((b2, after_charge, o.gold_after, next_inv))
+                                    time += mass * o.elapsed_sec
+                        t_map[args] = (extended, wipe, time)
+                    else:
+                        merged_inv: dict[tuple[int, bool, int, object], list[float]] = defaultdict(list)
+                        for delta, remaining, prob in steps:
+                            b = bucket + delta
+                            pts, rem = divmod(b * ticks + offset, 100)
+                            outcomes = (
+                                wallet_model(node_i, pts, rem, remaining, wallet, inv_key)
+                                if pass_inv
+                                else wallet_model(node_i, pts, rem, remaining, wallet)
+                            )
+                            if not isclose(fsum(o.probability for o in outcomes), 1.0, abs_tol=1e-12):
+                                raise ValueError("wallet rewards must have unit probability mass")
+                            for o in outcomes:
+                                extra, residue = divmod(o.extra_base_pts * rate, ticks)
+                                if residue or o.gold_after < 0 or o.elapsed_sec < 0 or not 0 <= o.probability <= 1:
+                                    raise ValueError("invalid conditional wallet reward")
+                                if o.probability:
+                                    mass = prob * o.probability
+                                    q_gold = (o.gold_after // gold_bucket_size) * gold_bucket_size
+                                    next_inv = inv_key if o.inventory_key is None else o.inventory_key
+                                    after_charge = remaining or (o.revive_granted and not charge)
+                                    merged_inv[b + extra, after_charge, q_gold, next_inv].append(mass)
+                                    time += mass * o.elapsed_sec
+                        out = [
+                            (b2, rem2, g2, inv2, fsum(probs))
+                            for (b2, rem2, g2, inv2), probs in merged_inv.items()
+                        ]
+                        t_map[args] = (out, wipe, time)
+                        exits.update(merged_inv.keys())
+            trans_at[i] = t_map
+            for child in graph.children[i]:
+                entries_at[child].update(exits)
 
-    def state_key(i, bucket, charge, gold):
-        return (i, bucket, charge, gold) if wallet_model is not None else (i, bucket, charge)
+        values_at = {i: {} for i in graph.nodes}
+        for i in reversed(graph.order):
+            t_map = trans_at.get(i)
+            if not t_map:
+                continue
+            children = graph.children[i]
+            n_children = len(children)
+            is_clear_end = i in clear_ends
+            child_vals = [values_at[c] for c in children] if n_children else ()
+            after_i = {}
+            val_i = {}
+            for args, (steps, _, time) in t_map.items():
+                score = clear = hit = 0.0
+                upper = -1
+                for step in steps:
+                    if track_inv:
+                        b, remaining, wallet, inv2, prob = step
+                        exit_state = (b, remaining, wallet, inv2)
+                    else:
+                        b, remaining, wallet, prob = step
+                        exit_state = (b, remaining, wallet)
+                    cont = after_i.get(exit_state)
+                    if cont is None:
+                        if n_children == 1:
+                            c0 = children[0]
+                            cont = child_vals[0][exit_state]
+                            pkey = (
+                                (i, b, remaining, wallet, inv2)
+                                if track_inv
+                                else ((i, b, remaining, wallet) if has_wallet else (i, b, remaining))
+                            )
+                            policy[pkey] = c0
+                        elif n_children > 1:
+                            best_c = children[0]
+                            best_m = child_vals[0][exit_state]
+                            best_k = (
+                                (best_m[2] - lambda_rate * best_m[3], best_m[0], best_m[1], -best_m[3])
+                                if use_target
+                                else (best_m[0], best_m[1], -best_m[3])
+                            )
+                            max_u = best_m[4]
+                            for idx in range(1, n_children):
+                                c = children[idx]
+                                m = child_vals[idx][exit_state]
+                                if m[4] > max_u:
+                                    max_u = m[4]
+                                k = (
+                                    (m[2] - lambda_rate * m[3], m[0], m[1], -m[3])
+                                    if use_target
+                                    else (m[0], m[1], -m[3])
+                                )
+                                if k > best_k:
+                                    best_c, best_m, best_k = c, m, k
+                            pkey = (
+                                (i, b, remaining, wallet, inv2)
+                                if track_inv
+                                else ((i, b, remaining, wallet) if has_wallet else (i, b, remaining))
+                            )
+                            policy[pkey] = best_c
+                            cont = best_m if max_u == best_m[4] else (best_m[0], best_m[1], best_m[2], best_m[3], max_u)
+                        elif is_clear_end:
+                            sc = points(b)
+                            cont = (float(sc), 1.0, float(sc >= target_score), 0.0, b)
+                        else:
+                            cont = (0.0, 0.0, 0.0, 0.0, -1)
+                        after_i[exit_state] = cont
+                    score += prob * cont[0]
+                    clear += prob * cont[1]
+                    hit += prob * cont[2]
+                    time += prob * cont[3]
+                    if cont[4] > upper:
+                        upper = cont[4]
+                val_i[args] = (score, clear, hit, time, upper)
+            values_at[i] = val_i
 
-    @cache
-    def after_node(i, bucket, charge, gold):
-        children = graph.children[i]
-        if children:
-            options = [(c, values[c, bucket, charge, gold]) for c in children]
-            child, chosen = max(options, key=lambda pair: key(pair[1]))
-            policy[state_key(i, bucket, charge, gold)] = child
-            return replace(chosen, upper=max(m.upper for _, m in options))
-        if i in graph.clear_ends:
-            score = points(bucket)
-            return _Metrics(score, 1, float(score >= target_score), upper=bucket)
-        return _Metrics()
+        def entry_key(pair):
+            m = pair[1]
+            return (m[2] - lambda_rate * m[3], m[0], m[1], -m[3]) if use_target else (m[0], m[1], -m[3])
 
-    for i in reversed(graph.order):
-        for bucket, charge, gold in entries_at.pop(i, ()):
-            steps, _, time = transitions(i, bucket, charge, gold)
-            score = clear = hit = 0.0
-            upper = -1
-            for b, remaining, wallet, prob in steps:
-                continuation = after_node(i, b, remaining, wallet)
-                score += prob * continuation.score
-                clear += prob * continuation.clear
-                hit += prob * continuation.hit
-                time += prob * continuation.time
-                upper = max(upper, continuation.upper)
-            values[i, bucket, charge, gold] = _Metrics(score, clear, hit, time, upper)
+        entries = [(i, values_at[i][initial]) for i in starts]
+        entry, metrics = max(entries, key=entry_key)
+        bound = max(m[4] for _, m in entries)
+        mass = defaultdict(lambda: defaultdict(float))
+        mass[entry][initial] = 1.0
+        distribution = defaultdict(float)
+        for i in graph.order:
+            incoming_map = mass.pop(i, None)
+            if not incoming_map:
+                continue
+            t_map = trans_at[i]
+            has_children = bool(graph.children[i])
+            is_clear_end = i in clear_ends
+            for state_args, incoming in incoming_map.items():
+                steps, wipe, _ = t_map[state_args]
+                if wipe:
+                    distribution[0] += incoming * wipe
+                for step in steps:
+                    if track_inv:
+                        b, remaining, wallet, inv2, prob = step
+                        exit_state = (b, remaining, wallet, inv2)
+                        key_state = (i, b, remaining, wallet, inv2)
+                    else:
+                        b, remaining, wallet, prob = step
+                        exit_state = (b, remaining, wallet)
+                        key_state = (i, b, remaining, wallet) if has_wallet else (i, b, remaining)
+                    if has_children:
+                        if key_state not in policy:
+                            raise RuntimeError(f"missing policy entry for nonterminal state {key_state}")
+                        child = policy[key_state]
+                        mass[child][exit_state] += incoming * prob
+                    else:
+                        distribution[points(b) if is_clear_end else 0] += incoming * prob
 
-    entries = [(i, values[i, *initial]) for i in starts]
-    entry, metrics = max(entries, key=lambda pair: key(pair[1]))
-    bound = max(m.upper for _, m in entries)
-    mass = defaultdict(lambda: defaultdict(float))
-    mass[entry][initial_bucket, revive_available, initial_gold] = 1.0
-    distribution = defaultdict(float)
-    for i in graph.order:
-        for (bucket, charge, gold), incoming in mass.pop(i, {}).items():
-            steps, wipe, _ = transitions(i, bucket, charge, gold)
-            if wipe:
-                distribution[0] += incoming * wipe
-            for b, remaining, wallet, prob in steps:
-                child = policy.get(state_key(i, b, remaining, wallet))
-                if child is not None:
-                    mass[child][b, remaining, wallet] += incoming * prob
+        route = []
+        i = entry
+        cur_state = initial
+        while i is not None:
+            route.append(nodes_by_id[i])
+            steps, _, _ = trans_at[i][cur_state]
+            if not steps:
+                break
+            if graph.children[i]:
+                def _rollout_weight(step):
+                    if track_inv:
+                        key_st = (i, step[0], step[1], step[2], step[3])
+                        ex = (step[0], step[1], step[2], step[3])
+                        p = step[4]
+                    else:
+                        key_st = (i, step[0], step[1], step[2]) if has_wallet else (i, step[0], step[1])
+                        ex = (step[0], step[1], step[2])
+                        p = step[3]
+                    return p * values_at[policy[key_st]][ex][1]
+                chosen_step = max(steps, key=_rollout_weight)
+                if track_inv:
+                    cur_state = (chosen_step[0], chosen_step[1], chosen_step[2], chosen_step[3])
+                    key_state = (i, *cur_state)
                 else:
-                    distribution[points(b) if i in graph.clear_ends else 0] += incoming * prob
-    route, i, b, charge, gold = [], entry, initial_bucket, revive_available, initial_gold
-    while i is not None:
-        route.append(graph.nodes[i])
-        steps, _, _ = transitions(i, b, charge, gold)
-        if not steps:
-            break
-        b, charge, gold, _ = max(steps, key=lambda step: step[3] * after_node(i, *step[:3]).clear)
-        i = policy.get(state_key(i, b, charge, gold))
-    top = 0 if bound < 0 else points(bound)
-    return RouteDPResult(route, dict(sorted(distribution.items())), metrics.score, metrics.clear,
-                         metrics.hit, metrics.time, top, max(300, bound),
-                         ticks / 100, policy)
+                    cur_state = (chosen_step[0], chosen_step[1], chosen_step[2])
+                    key_state = (i, *cur_state) if has_wallet else (i, cur_state[0], cur_state[1])
+                if key_state not in policy:
+                    raise RuntimeError(f"missing policy entry for nonterminal rollout state {key_state}")
+                i = policy[key_state]
+            else:
+                clear_w = 1.0 if i in clear_ends else 0.0
+                chosen_step = max(steps, key=lambda step: step[-1] * clear_w)
+                cur_state = chosen_step[:-1]
+                i = None
+        top = 0 if bound < 0 else points(bound)
+        return RouteDPResult(route, dict(sorted(distribution.items())), metrics[0], metrics[1],
+                             metrics[2], metrics[3], top, max(300, bound),
+                             ticks / 100, policy)
+
+    if has_wallet and (initial_inventory_key is not None or requires_inv):
+        result = _run_dp(True)
+    else:
+        result = _run_dp(False)
+        if result is None:
+            result = _run_dp(True)
+    assert result is not None
+    return result
 
 
 @dataclass(frozen=True)
@@ -395,13 +777,59 @@ class OpeningMapEvaluation(RouteDPResult):
 
 def score_opening_map(nodes, settings, difficulty, outcome_specs=None, target_score=0,
                       lambda_rate=0.0, restart_time_sec=1.0, revive_available=False,
-                      *, confirmed_pts=0, score_remainder=0) -> OpeningMapEvaluation:
+                      *, confirmed_pts=0, score_remainder=0,
+                      wallet_model: WalletModel | None = None, initial_gold: int = 0,
+                      gold_bucket_size: int = 1,
+                      economy_profile: MacroEconomyProfile | None = None,
+                      initial_inventory_key: object = None) -> OpeningMapEvaluation:
     if restart_time_sec < 0 or not isfinite(restart_time_sec):
         raise ValueError("invalid restart duration")
-    result = solve_route_dp(nodes, settings, difficulty, outcome_specs, target_score, lambda_rate,
-                            revive_available, confirmed_pts=confirmed_pts, score_remainder=score_remainder)
-    gate = evaluate_early_stop(confirmed_pts, result.hard_upper_bound - confirmed_pts, target_score,
+    graph = nodes if isinstance(nodes, RouteGraph) else build_route_graph(nodes)
+    result = solve_route_dp(graph, settings, difficulty, outcome_specs, target_score, lambda_rate,
+                            revive_available, confirmed_pts=confirmed_pts, score_remainder=score_remainder,
+                            wallet_model=wallet_model, initial_gold=initial_gold,
+                            gold_bucket_size=gold_bucket_size, economy_profile=economy_profile,
+                            initial_inventory_key=initial_inventory_key)
+    upper_bound = result.hard_upper_bound
+    if wallet_model is not None and gold_bucket_size > 1 and target_score > 0:
+        from .marginal_eval import PlanningState, estimate_score_ceiling
+
+        ceiling_state = PlanningState(
+            difficulty=difficulty,
+            gold=initial_gold,
+            confirmed_pts=confirmed_pts,
+            score_remainder=score_remainder,
+            has_enhance_node_21=economy_profile.has_enhance_node_21 if economy_profile is not None else True,
+            has_enhance_node_41=economy_profile.has_enhance_node_41 if economy_profile is not None else True,
+            extra_discount_pct=economy_profile.guild.extra_shop_discount_pct if economy_profile is not None else 0,
+            gold_income_multiplier=economy_profile.guild.gold_income_multiplier if economy_profile is not None else 1.0,
+        )
+        ceiling = estimate_score_ceiling(
+            ceiling_state,
+            tuple(graph.nodes.values()),
+            settings,
+            economy_profile=economy_profile,
+            outcome_specs=outcome_specs,
+        )
+        upper_bound = max(upper_bound, ceiling.optimistic_upper_bound)
+    gate = evaluate_early_stop(confirmed_pts, upper_bound - confirmed_pts, target_score,
                                result.prob_reach_target, result.expected_time_sec, lambda_rate)
+    if (
+        gate.should_retire
+        and wallet_model is not None
+        and gold_bucket_size > 1
+        and target_score > 0
+    ):
+        exact = solve_route_dp(
+            graph, settings, difficulty, outcome_specs, target_score, lambda_rate,
+            revive_available, confirmed_pts=confirmed_pts, score_remainder=score_remainder,
+            wallet_model=wallet_model, initial_gold=initial_gold, gold_bucket_size=1,
+            economy_profile=economy_profile, initial_inventory_key=initial_inventory_key,
+        )
+        exact_gate = evaluate_early_stop(confirmed_pts, exact.hard_upper_bound - confirmed_pts, target_score,
+                                         exact.prob_reach_target, exact.expected_time_sec, lambda_rate)
+        result = exact
+        gate = exact_gate
     return OpeningMapEvaluation(**vars(result), should_reroll=gate.should_retire,
                                 decision=gate.decision, reason=gate.reason,
                                 attempt_time_sec=restart_time_sec if gate.should_retire else result.expected_time_sec)
