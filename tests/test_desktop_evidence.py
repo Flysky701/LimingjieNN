@@ -80,3 +80,33 @@ class DesktopEvidenceTests(unittest.TestCase):
             if 'quest_id' in (change or {}):
                 row['allNodes'][1]['quest_id'] = 8
             self.assertEqual(MapReplayEpisode.from_dict(row).desktop_attempts, ())
+
+    def test_pwin_coverage_counts_first_action_once_and_preserves_missing_gold(self):
+        from pathlib import Path
+        from scripts.audit_desktop_replays import FeatureCatalog, audit
+
+        catalog = FeatureCatalog.load(Path(__file__).resolve().parents[1] /
+                                      'models/r3_v3_a128_b128_dist4_s45/feature_pack.json')
+        q = next(q for q in catalog.quests.values() if q.bucket == 'robot_ex')
+        uid = next(iter(catalog.units))
+        row = export()
+        row['settled_score'] = None
+        row['allNodes'][1]['block_type'] = 3
+        row['battle_team_attempts'] = [dict(sampleId='s', roundId='r', teamIndex=1, teamUnitIds=[uid])]
+        sample = row['battle_samples'][0]
+        sample.update(team_unit_ids=[uid], owned_unit_ids=[uid], owned_unit_count=1, submitted_teams=[[uid]],
+                      team_index=1, planned_teams=1, is_continuation=False, db_version=catalog.db_version,
+                      bucket=q.bucket, quest_id=q.quest_id, canonical_wave_sig=q.canonical_wave_sig,
+                      owned_role_counts=[0]*8, owned_talent_counts=[0]*5, mark_stacks=[0]*5)
+        sample['runs'][0].update(result=1, outcome_class=2)
+        sample['outcome_counts'] = [0, 0, 1]
+        row['ledger_entries'][-1]['outcome'] = '1'
+        row['ledger_entries'].append(dict(row['ledger_entries'][-1], itemId='retry', txKey='win:2:attempt:retry'))
+        row['battle_samples'].append(dict(sample, sample_id='retry'))
+        row['battle_team_attempts'].append(dict(row['battle_team_attempts'][0], sampleId='retry'))
+        counts = audit([row], catalog)['pwin_coverage']
+        self.assertEqual((counts['single_nonwins'], counts['single_nonwins_episodes']), (2, 1))
+        self.assertEqual((counts['complete_first'], counts['complete_nonwins'], counts['masked_gold']), (1, 1, 1))
+        sample['owned_unit_ids'] = [uid, -1]
+        sample['owned_unit_count'] = 2
+        self.assertEqual(audit([row], catalog)['pwin_coverage']['complete_first'], 0)

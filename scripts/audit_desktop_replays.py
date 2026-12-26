@@ -1,10 +1,12 @@
 """Aggregate Desktop replay evidence locally. Never print identifiers or raw records."""
 import json
 from collections import Counter
+from dataclasses import replace
 from pathlib import Path
 from statistics import mean, median
 
 from labyrinth_nn.catalog.schema import FeatureCatalog
+from labyrinth_nn.data.dataset import build_vocab_maps, featurize_sample
 from labyrinth_nn.env.run_env import MapReplayEpisode
 from labyrinth_nn.planning.route_dp import BlockType
 from labyrinth_nn.planning.scoring import ScoreCounts, compute_final_score
@@ -33,7 +35,52 @@ def ledger_counts(entries):
     )
 
 
+def pwin_coverage(row, episode, catalog, vocab):
+    """Count first recorded map actions with complete R3 vocabulary, per episode."""
+    counts = Counter()
+    if not episode.initial_gold_known:
+        return counts
+    first = {}
+    for e in row['ledger_entries']:
+        if e['kind'] == 'BATTLE_ATTEMPT':
+            first.setdefault(e['blockId'], e.get('itemId'))
+    raw = {s['sample_id']: s for s in row['battle_samples']}
+    for a in episode.desktop_attempts or ():
+        if a.event:
+            continue
+        s = episode.recorded_sample(a.block_id, a.sample_id, a.round_id, a.teams)
+        if s.db_version != catalog.db_version:
+            continue
+        r = raw[a.sample_id]
+        if (len(a.teams) != 1 or r.get('team_index') != 1 or r.get('planned_teams') != 1
+                or r.get('is_continuation') is not False):
+            continue
+        counts['single'] += 1
+        counts['single_nonwins'] += s.runs[0].result != 0
+        if first[a.block_id] != a.sample_id:
+            continue
+        counts['first_single'] += 1
+        q = catalog.quests.get(s.quest_id)
+        if (not q or q.canonical_wave_sig != s.canonical_wave_sig or q.bucket != s.bucket
+                or set(s.owned_unit_ids) - catalog.units.keys() or set(s.relic_ids) - catalog.relics.keys()
+                or len(s.owned_unit_ids) > 64 or len(s.relic_ids) > 32 or len(s.team_unit_ids) > 5
+                or (len(s.mark_stacks), len(s.owned_role_counts), len(s.owned_talent_counts)) != (5, 8, 5)):
+            continue
+        clean = replace(s, runs=[], outcome_counts=[0, 0, 0], mean_damage_ratio=0, mean_win_rem_time=None)
+        features = featurize_sample(catalog, clean, **vocab)
+        if len(features['global_feats']) != 41 or len(features['team_synergy']) != 17:
+            raise ValueError('unexpected R3 feature dimensions')
+        counts['complete_first'] += 1
+        counts['complete_nonwins'] += s.runs[0].result != 0
+        counts['masked_gold'] += not features['gold_known']
+    for name in ('single', 'single_nonwins', 'complete_first', 'complete_nonwins'):
+        counts[name + '_episodes'] = int(bool(counts[name]))
+    return counts
+
+
 def audit(rows, catalog):
+    vocab = build_vocab_maps(catalog)
+    coverage = Counter()
     totals = Counter()
     scores = []
     deltas = Counter()
@@ -43,6 +90,7 @@ def audit(rows, catalog):
         quests = {(n['area'], n['quest_id']) for n in row['allNodes']
                   if n.get('quest_id') and n['block_type'] in (BlockType.NORMAL_BATTLE, BlockType.EX_BATTLE, BlockType.BOSS)}
         episode = MapReplayEpisode.from_dict(row)
+        coverage.update(pwin_coverage(row, episode, catalog, vocab))
         known = episode.initial_gold_known
         attempts = episode.desktop_attempts or ()
         totals['known_gold'] += known
@@ -89,7 +137,7 @@ def audit(rows, catalog):
             totals['cleared_known_gold'] += known
             totals['cleared_locked_samples'] += locked
             totals['cleared_known_and_locked'] += known and locked
-    summary = dict(totals=totals, ledger_minus_settled=deltas)
+    summary = dict(totals=totals, pwin_coverage=coverage, ledger_minus_settled=deltas)
     if scores:
         summary['cleared'] = dict(n=len(scores), minimum=min(scores), maximum=max(scores),
                                   mean=mean(scores), median=median(scores), hits_53000=sum(s >= 53000 for s in scores))
