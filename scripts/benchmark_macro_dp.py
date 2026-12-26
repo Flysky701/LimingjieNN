@@ -129,6 +129,30 @@ def _eval_chunk(args: tuple[str, str, int, list[int], int, float, int, int]) -> 
     return rows
 
 
+def paired_comparison(reference: dict[int, int], candidate: dict[int, int], target: int) -> dict:
+    """Count each opening once, including zero settlements for failed or abandoned runs."""
+    if not reference or reference.keys() != candidate.keys():
+        raise ValueError("paired policies require the same nonempty seed set")
+    deltas = [candidate[i] - score for i, score in reference.items()]
+    return {
+        "attempts": len(deltas),
+        "mean_score_delta": sum(deltas) / len(deltas),
+        "higher": sum(d > 0 for d in deltas),
+        "equal": deltas.count(0),
+        "lower": sum(d < 0 for d in deltas),
+        "target_score": target,
+        "hits_gained": sum(score < target <= candidate[i] for i, score in reference.items()),
+        "hits_lost": sum(candidate[i] < target <= score for i, score in reference.items()),
+    }
+
+
+def summary_json(row: PolicyBenchmarkSummary) -> dict:
+    data = asdict(row)
+    if row.report.target_hits == 0:
+        data["report"]["mean_time_per_target_hit_sec"] = None
+    return data
+
+
 def evaluate_policy(
     label: str,
     policy_kind: str,
@@ -144,6 +168,7 @@ def evaluate_policy(
     workers: int = 1,
     report_target_score: int = 53000,
     pool: ProcessPoolExecutor | None = None,
+    scores: dict[int, int] | None = None,
 ) -> PolicyBenchmarkSummary:
     seeds = [base_seed + i for i in range(episodes)]
     t_wall0 = time.perf_counter()
@@ -173,13 +198,17 @@ def evaluate_policy(
         all_rows.sort(key=lambda row: row[0])
 
     wall_sec = time.perf_counter() - t_wall0
+    if scores is not None:
+        if [seed for seed, _, _ in all_rows] != seeds:
+            raise ValueError("incomplete or duplicate benchmark seeds")
+        scores.update((seed, o.final_score if o.status == "clear" else 0) for seed, o, _ in all_rows)
     outcomes = [row[1] for row in all_rows]
     latencies = sorted(row[2] for row in all_rows)
     report = BenchmarkReport.from_outcomes(outcomes, target_score=report_target_score)
 
     clears = [o for o in outcomes if o.status == "clear"]
     n_clr = len(clears) or 1
-    p95_idx = min(len(latencies) - 1, int(0.95 * len(latencies))) if latencies else 0
+    p95_idx = min(len(latencies) - 1, math.ceil(0.95 * len(latencies)) - 1) if latencies else 0
 
     return PolicyBenchmarkSummary(
         label=label,
@@ -243,6 +272,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.episodes < 1:
+        raise ValueError("--episodes must be positive")
+    scores = {}
     guild_key = guild_economy_for(args.guild).key
     report_target = args.target_score if args.target_score > 0 else 53000
 
@@ -285,6 +317,7 @@ def main(argv: list[str] | None = None) -> int:
                 workers=args.workers,
                 report_target_score=report_target,
                 pool=shared_pool,
+                scores=scores.setdefault(label, {}),
             )
             policy_rows.append(row)
             print(f"  [done] {label:24s} wall={row.wall_time_sec:5.2f}s ({row.mean_latency_ms:5.1f}ms/ep)", flush=True)
@@ -309,6 +342,7 @@ def main(argv: list[str] | None = None) -> int:
                     workers=args.workers,
                     report_target_score=args.target_score,
                     pool=shared_pool,
+                    scores=scores.setdefault(label, {}),
                 )
                 targeted_rows.append(row)
                 print(f"  [done] {label:24s} wall={row.wall_time_sec:5.2f}s ({row.mean_latency_ms:5.1f}ms/ep)", flush=True)
@@ -384,17 +418,25 @@ def main(argv: list[str] | None = None) -> int:
         f"total wall={total_wall:.2f}s"
     )
 
+    pairs = {}
+    for reference, candidate in [(policy_rows[0], policy_rows[2]), (policy_rows[1], policy_rows[2]),
+                                 *([tuple(targeted_rows)] if targeted_rows else [])]:
+        name = f"{candidate.label} vs {reference.label}"
+        pairs[name] = paired_comparison(scores[reference.label], scores[candidate.label], report_target)
+        print(f"Paired {name}: {pairs[name]}")
+
     if args.json_out:
         out_path = Path(args.json_out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         payload: dict[str, Any] = {
-            "config": vars(args),
-            "expected_score_mode": [asdict(r) for r in policy_rows],
-            "targeted_mode": [asdict(r) for r in targeted_rows],
-            "guild_comparison": [asdict(r) for r in guild_rows],
+            "config": {k: v for k, v in vars(args).items() if k != "json_out"},
+            "paired": pairs,
+            "expected_score_mode": [summary_json(r) for r in policy_rows],
+            "targeted_mode": [summary_json(r) for r in targeted_rows],
+            "guild_comparison": [summary_json(r) for r in guild_rows],
             "total_wall_sec": total_wall,
         }
-        out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
         print(f"Saved JSON report to {out_path}")
 
     return 0
