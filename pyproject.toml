@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "labyrinth-nn"
-version = "0.1.0"
+version = "0.2.0"
 description = "Clean-room Two-Tower Battle Critic and Global Official-Score Planner for PCR Labyrinth (CN)."
 readme = "README.md"
 license = "CC-BY-NC-SA-4.0"
