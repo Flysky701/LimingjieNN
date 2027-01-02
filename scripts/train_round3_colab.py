@@ -17,12 +17,15 @@ from __future__ import annotations
 import argparse
 import gzip
 import hashlib
+import inspect
 import json
 import math
 import os
 import random
+import re
 import shutil
 import sys
+import tempfile
 import time
 from collections import Counter, defaultdict
 from dataclasses import replace
@@ -50,7 +53,7 @@ from labyrinth_nn.train.losses import (
     fit_bucket_calibration,
     fit_temperature,
 )
-from labyrinth_nn.train.metrics import evaluate_predictions
+from labyrinth_nn.train.metrics import EVAL_BUCKETS, evaluate_by_difficulty, evaluate_predictions
 
 ALL_BUCKETS = ("normal", "unknown_normal", "other_ex", "robot_ex", "special_dual_ex", "boss_3f_d5", "boss_5f_d5")
 SPLIT_RANK = {"train": 0, "val": 1, "val_select": 2, "val_calib": 3, "sealed": 4}
@@ -63,15 +66,28 @@ KNOWN_STAGE_MANIFESTS = (
     "explore_set.manifest.json",
     "new_units.manifest.json",
     "s4_eval.manifest.json",
+    "tw_base_t1.manifest.json",
+    "tw_base_t2.manifest.json",
+    "tw_new_units_t1.manifest.json",
+    "tw_new_units_t2.manifest.json",
+    "tw_hard_t2.manifest.json",
+    "tw_sealed.manifest.json",
 )
 AREA_ROLLOUT_ROUNDS = frozenset({"r3an", "r4_set_3an"})
-CONTRAST_GROUP_ROUNDS = frozenset({"r3a", "r3b", "r4_set_3a", "r4_set_explore", "r4_set_new_units"})
+CONTRAST_GROUP_ROUNDS = frozenset({
+    "r3a", "r3b", "r4_set_3a", "r4_set_explore", "r4_set_new_units",
+    "tw_base_t1", "tw_base_t2", "tw_new_units_t1", "tw_new_units_t2", "tw_hard_t2",
+})
 ENTITY_EMBEDDING_SPECS = (
     ("tower_a.unit_emb.weight", "unit_to_idx", "unit"),
     ("tower_a.enemy_emb.weight", "enemy_to_idx", "enemy"),
     ("tower_a.quest_emb.weight", "quest_to_idx", "quest"),
     ("tower_a.relic_emb.weight", "relic_to_idx", "relic"),
 )
+DIFF_EMB_KEY = "tower_a.diff_emb.weight"
+DIFF_EMB_WARM_START_NOISE_STD = 0.01
+DIFF_EMB_WARM_START_SEED = 20270102
+STANDALONE_CN_TOKEN_RE = re.compile(r"(^|[._-])cn([._-]|$)", re.IGNORECASE)
 
 PRESETS: dict[str, dict[str, Any]] = {
     "diag_old_loss": {
@@ -172,14 +188,95 @@ PRESETS: dict[str, dict[str, Any]] = {
         "lr": 4.5e-4, "weight_decay": 3.0e-2, "lr_schedule": "cosine", "warmup_ratio": 0.06,
         "grad_clip_norm": 1.0, "epochs": 20, "batch_size": 512,
     },
+    "tw_a128_b128": {
+        "ablation_mode": "tw_set_a128_b128",
+        "d_model": 128, "n_heads": 4, "n_context_layers": 2,
+        "d_team": 128, "n_team_heads": 4, "n_team_layers": 2,
+        "max_difficulties": 16,
+        "n_relic_queries": 8, "dropout": 0.10,
+        "use_cross_rerank": True, "use_state_value_head": True,
+        "use_relic_static_feats": True, "use_v3_heads": True,
+        "damage_loss_mode": "masked_nll", "damage_loss_weight": 0.25,
+        "time_loss_weight": 0.50, "time_nll_weight": 0.08,
+        "expected_income_loss_weight": 0.60,
+        "affinity_loss_weight": 0.10, "speed_affinity_loss_weight": 0.15,
+        "ranking_loss_weight": 0.50, "speed_ranking_loss_weight": 0.80, "speed_ranking_min_diff": 0.04,
+        "cluster_win_loss_weight": 0.40,
+        "state_value_loss_weight": 0.25, "state_value_rem_time_loss_weight": 0.25,
+        "lr": 7.0e-4, "weight_decay": 1.5e-2, "lr_schedule": "cosine", "warmup_ratio": 0.06,
+        "grad_clip_norm": 1.0, "epochs": 18, "batch_size": 512,
+    },
+    "tw_a96_b128": {
+        "ablation_mode": "tw_set_a96_b128",
+        "d_model": 96, "n_heads": 4, "n_context_layers": 2,
+        "d_team": 128, "n_team_heads": 4, "n_team_layers": 2,
+        "max_difficulties": 16,
+        "n_relic_queries": 8, "dropout": 0.10,
+        "use_cross_rerank": True, "use_state_value_head": True,
+        "use_relic_static_feats": True, "use_v3_heads": True,
+        "damage_loss_mode": "masked_nll", "damage_loss_weight": 0.25,
+        "time_loss_weight": 0.50, "time_nll_weight": 0.08,
+        "expected_income_loss_weight": 0.60,
+        "affinity_loss_weight": 0.10, "speed_affinity_loss_weight": 0.15,
+        "ranking_loss_weight": 0.50, "speed_ranking_loss_weight": 0.80, "speed_ranking_min_diff": 0.04,
+        "cluster_win_loss_weight": 0.40,
+        "state_value_loss_weight": 0.25, "state_value_rem_time_loss_weight": 0.25,
+        "lr": 1.0e-3, "weight_decay": 1.5e-2, "lr_schedule": "cosine", "warmup_ratio": 0.05,
+        "grad_clip_norm": 1.0, "epochs": 24, "batch_size": 512,
+    },
+    "tw_a112_b112": {
+        "ablation_mode": "tw_set_a112_b112",
+        "d_model": 112, "n_heads": 4, "n_context_layers": 2,
+        "d_team": 112, "n_team_heads": 4, "n_team_layers": 2,
+        "max_difficulties": 16,
+        "n_relic_queries": 8, "dropout": 0.10,
+        "use_cross_rerank": True, "use_state_value_head": True,
+        "use_relic_static_feats": True, "use_v3_heads": True,
+        "damage_loss_mode": "masked_nll", "damage_loss_weight": 0.25,
+        "time_loss_weight": 0.50, "time_nll_weight": 0.08,
+        "expected_income_loss_weight": 0.60,
+        "affinity_loss_weight": 0.10, "speed_affinity_loss_weight": 0.15,
+        "ranking_loss_weight": 0.50, "speed_ranking_loss_weight": 0.80, "speed_ranking_min_diff": 0.04,
+        "cluster_win_loss_weight": 0.40,
+        "state_value_loss_weight": 0.25, "state_value_rem_time_loss_weight": 0.25,
+        "lr": 1.0e-3, "weight_decay": 1.5e-2, "lr_schedule": "cosine", "warmup_ratio": 0.05,
+        "grad_clip_norm": 1.0, "epochs": 24, "batch_size": 512,
+    },
 }
+
+
+def _is_tw_row(row: dict[str, Any]) -> bool:
+    for key in ("db_version", "round_id", "stage"):
+        val = str(row.get(key) or "").strip().lower()
+        if val.startswith("tw"):
+            return True
+    return False
+
+
+def _extract_row_difficulty(row: dict[str, Any]) -> int:
+    raw_diff = row.get("difficulty")
+    if _is_tw_row(row):
+        if raw_diff is None or int(raw_diff) <= 0:
+            raise ValueError(
+                f"TW sample {row.get('sample_id', '<unknown>')} is missing a valid positive 'difficulty': {raw_diff!r}"
+            )
+        return int(raw_diff)
+    return 5 if raw_diff is None else int(raw_diff)
+
+
+def _normalize_sim_mode(value: str | None) -> str:
+    val = str(value or "").strip().lower()
+    if val in ("pure_set", "set"):
+        return "set"
+    return val
 
 
 def compute_parent_state_id(row: dict[str, Any]) -> str:
     """Always recompute canonical wave-free physical parent ID from row content (rejecting forged aliases)."""
+    difficulty = _extract_row_difficulty(row)
     payload = {
         "area": int(row.get("area", 0)),
-        "difficulty": int(row.get("difficulty", 5)),
+        "difficulty": difficulty,
         "owned": sorted(int(u) for u in row.get("owned_unit_ids", ())),
         "relics": sorted(int(r) for r in row.get("relic_ids", ())),
         "gold": None if row.get("alpha_rupee") is None else int(row["alpha_rupee"]),
@@ -202,6 +299,8 @@ def _normalize_explicit_split(value: str | None) -> str | None:
     if value is None:
         return None
     val = str(value).strip().lower()
+    if not val:
+        return None
     if val == "test":
         return "sealed"
     if val in SPLIT_RANK:
@@ -264,22 +363,50 @@ def _iter_s4_locked_rows(s4_dir: Path):
     return out_rows, shard_hashes
 
 
-def _iter_verified_source_rows(paths: list[Path]) -> tuple[list[dict[str, Any]], str]:
+def _iter_verified_source_rows(
+    paths: list[Path],
+    *,
+    expected_catalog_sha256: str | None = None,
+    expected_db_version: str | None = None,
+) -> tuple[list[dict[str, Any]], str]:
     """Loads all input sources with manifest/lock verification and returns (rows, data_fingerprint)."""
     all_rows: list[dict[str, Any]] = []
     fingerprints: list[tuple[str, str]] = []
+    seen_meta: dict[str, tuple[str, str]] = {}
 
-    for p in paths:
+    def _check_manifest_meta(mp: Path, manifest: dict[str, Any]) -> None:
+        checks = (
+            ("db_version", str(manifest.get("db_version") or "").strip(), expected_db_version),
+            ("catalog_sha256", str(manifest.get("catalog_sha256") or "").strip(), expected_catalog_sha256),
+            ("sim_mode", _normalize_sim_mode(manifest.get("sim_mode")), None),
+        )
+        for field, val, expected in checks:
+            if not val:
+                continue
+            if expected and val != expected:
+                raise ValueError(f"Manifest {mp} {field} ({val}) disagrees with expected ({expected})")
+            prev = seen_meta.get(field)
+            if prev is not None and prev[0] != val:
+                raise ValueError(
+                    f"Manifest {field} mismatch across stages: {prev[1]} has {prev[0]!r} vs {mp.name} has {val!r}"
+                )
+            seen_meta[field] = (val, mp.name)
+
+    for p in sorted(paths, key=lambda item: str(item)):
         if p.is_dir():
             if (p / "s4_input_lock.json").is_file():
                 s4_rows, s4_fp = _iter_s4_locked_rows(p)
                 all_rows.extend(s4_rows)
                 fingerprints.extend(s4_fp)
                 continue
-            r3_manifests = [p / n for n in KNOWN_STAGE_MANIFESTS if (p / n).is_file()]
+            r3_manifests = sorted(
+                (p / n for n in KNOWN_STAGE_MANIFESTS if (p / n).is_file()),
+                key=lambda mp: mp.name,
+            )
             if r3_manifests:
                 for mp in r3_manifests:
                     m = json.loads(mp.read_text(encoding="utf-8"))
+                    _check_manifest_meta(mp, m)
                     for sname, smeta in sorted(m.get("shards", {}).items()):
                         fp = p / sname
                         if not fp.is_file():
@@ -289,7 +416,8 @@ def _iter_verified_source_rows(paths: list[Path]) -> tuple[list[dict[str, Any]],
                             raise ValueError(f"Round 3 shard SHA-256 mismatch: {fp}")
                         fingerprints.append((sname, sha))
                         cnt = 0
-                        with gzip.open(fp, "rt", encoding="utf-8") as fh:
+                        opener = gzip.open if fp.suffix == ".gz" else open
+                        with opener(fp, "rt", encoding="utf-8") as fh:
                             for line in fh:
                                 if line.strip():
                                     all_rows.append(json.loads(line))
@@ -297,7 +425,10 @@ def _iter_verified_source_rows(paths: list[Path]) -> tuple[list[dict[str, Any]],
                         if cnt != int(smeta["rows"]):
                             raise ValueError(f"Round 3 shard row count mismatch: {fp}")
                 continue
-            files = sorted(list(p.glob("*.jsonl")) + list(p.glob("*.jsonl.gz")))
+            files = sorted(
+                list(p.glob("*.jsonl")) + list(p.glob("*.jsonl.gz")),
+                key=lambda fp: fp.name,
+            )
         else:
             if (p.parent / "s4_input_lock.json").is_file():
                 raise ValueError(
@@ -319,9 +450,18 @@ def _iter_verified_source_rows(paths: list[Path]) -> tuple[list[dict[str, Any]],
     return all_rows, fp_hash
 
 
-def load_round3_records(paths: list[Path]) -> tuple[list[dict[str, Any]], str]:
+def load_round3_records(
+    paths: list[Path],
+    *,
+    expected_catalog_sha256: str | None = None,
+    expected_db_version: str | None = None,
+) -> tuple[list[dict[str, Any]], str]:
     """Loads verified rows, recomputes canonical parent_state_id, and deduplicates with split precedence."""
-    raw_rows, data_fp = _iter_verified_source_rows(paths)
+    raw_rows, data_fp = _iter_verified_source_rows(
+        paths,
+        expected_catalog_sha256=expected_catalog_sha256,
+        expected_db_version=expected_db_version,
+    )
     by_sid: dict[str, dict[str, Any]] = {}
 
     for raw in raw_rows:
@@ -329,8 +469,10 @@ def load_round3_records(paths: list[Path]) -> tuple[list[dict[str, Any]], str]:
         counts = raw.get("outcome_counts") or [0, 0, 0]
         if sum(counts) <= 0:
             continue
+        difficulty = _extract_row_difficulty(raw)
         pid = compute_parent_state_id(raw)
         exp_split = _normalize_explicit_split(raw.get("split"))
+        round_id = str(raw.get("round_id") or raw.get("stage") or "")
 
         runs = raw.get("runs") or []
         n_runs = int(raw.get("n_runs") or (len(runs) if runs else sum(counts)))
@@ -349,14 +491,14 @@ def load_round3_records(paths: list[Path]) -> tuple[list[dict[str, Any]], str]:
         rec = {
             "sample": BattleSample(
                 sample_id=sid,
-                round_id=str(raw.get("round_id", "")),
+                round_id=round_id,
                 source=str(raw.get("source", "sim")),
                 db_version=str(raw.get("db_version", "")),
                 quest_id=int(raw["quest_id"]),
                 canonical_wave_sig=str(raw.get("canonical_wave_sig", "")),
                 bucket=str(raw["bucket"]),
                 area=int(raw["area"]),
-                difficulty=int(raw.get("difficulty", 5)),
+                difficulty=difficulty,
                 guild_id=int(raw.get("guild_id", 0)),
                 team_unit_ids=[int(u) for u in raw["team_unit_ids"]],
                 owned_unit_ids=[int(u) for u in raw["owned_unit_ids"]],
@@ -381,6 +523,8 @@ def load_round3_records(paths: list[Path]) -> tuple[list[dict[str, Any]], str]:
             "outcome_probs_exact": probs_est,
             "policy_state_value_win": raw.get("policy_state_value_win"),
             "policy_state_value_rem_time": raw.get("policy_state_value_rem_time"),
+            "plan_index": None if raw.get("plan_index") is None else int(raw["plan_index"]),
+            "team_index": None if raw.get("team_index") is None else int(raw["team_index"]),
         }
         prev = by_sid.get(sid)
         if prev is not None:
@@ -394,7 +538,18 @@ def load_round3_records(paths: list[Path]) -> tuple[list[dict[str, Any]], str]:
                 prev["explicit_split"] = new_sp
         else:
             by_sid[sid] = rec
-    return list(by_sid.values()), data_fp
+    ordered = sorted(
+        by_sid.values(),
+        key=lambda r: (
+            r["sample"].round_id,
+            r["plan_index"] is None,
+            r["plan_index"] if r["plan_index"] is not None else 0,
+            r["team_index"] is None,
+            r["team_index"] if r["team_index"] is not None else 0,
+            r["sample"].sample_id,
+        ),
+    )
+    return ordered, data_fp
 
 
 def split_by_parent_state(
@@ -612,6 +767,8 @@ def evaluate_utility_metrics(
     loader: DataLoader,
     device: torch.device,
     amp_dtype: torch.dtype | None = None,
+    *,
+    catalog: FeatureCatalog | None = None,
 ) -> dict[str, Any]:
     was_training = model.training
     model.eval()
@@ -621,6 +778,7 @@ def evaluate_utility_metrics(
     time_abs_errs = []
     time_in_90pi = []
     miyako_abs_errs = []
+    quests = catalog.quests if catalog is not None else {}
     try:
         for raw in loader:
             batch = batch_to_device(raw, device)
@@ -639,11 +797,15 @@ def evaluate_utility_metrics(
             c_pred = out["cluster_win_probs"].float().cpu().numpy() if "cluster_win_probs" in out else None
             c_tgt = batch["cluster_win_target"].float().cpu().numpy() if "cluster_win_target" in batch else None
             has_c = batch["has_cluster_win_target"].bool().reshape(-1).cpu().numpy() if "has_cluster_win_target" in batch else None
+            quest_ids = raw.get("quest_id")
 
             for i in range(len(probs)):
+                qid = int(quest_ids[i]) if quest_ids is not None else 0
+                q_entry = quests.get(qid)
+                limit_sec = float(q_entry.limit_time) if (q_entry is not None and q_entry.limit_time > 0) else 90.0
                 if has_t[i] and tgt[i, 0] >= 0.5:
                     err = abs(t_pred[i] - t_tgt[i])
-                    time_abs_errs.append(err * 90.0)
+                    time_abs_errs.append(err * limit_sec)
                     if t_std is not None:
                         time_in_90pi.append(1.0 if err <= 1.645 * t_std[i] else 0.0)
                 if c_pred is not None and c_tgt is not None and has_c is not None and has_c[i]:
@@ -657,6 +819,7 @@ def evaluate_utility_metrics(
                         "p_tgt": float(tgt[i, 0]),
                         "t_tgt": float(t_tgt[i]) if has_t[i] else 0.0,
                         "has_t": bool(has_t[i]),
+                        "limit_time": limit_sec,
                     })
     finally:
         model.train(was_training)
@@ -673,10 +836,11 @@ def evaluate_utility_metrics(
             oracle_wr = max(r["p_tgt"] for r in rows)
             wr_regs.append(max(0.0, oracle_wr - pick["p_tgt"]))
             def true_val(r):
+                lim = float(r.get("limit_time", 90.0))
                 if bucket == "boss_5f_d5":
-                    return 2000.0 * r["p_tgt"] + 100.0 * r["p_tgt"] * r["t_tgt"]
+                    return 2000.0 * r["p_tgt"] + (100.0 * lim / 90.0) * r["p_tgt"] * r["t_tgt"]
                 base = 2300.0 if bucket == "boss_3f_d5" else (300.0 if "ex" in bucket else 0.0)
-                return r["p_tgt"] * (base + 900.0 * r["t_tgt"])
+                return r["p_tgt"] * (base + (10.0 * lim) * r["t_tgt"])
             oracle_val = max(true_val(r) for r in rows)
             coin_regs.append(max(0.0, oracle_val - true_val(pick)))
             for a_i in range(len(rows)):
@@ -686,7 +850,8 @@ def evaluate_utility_metrics(
                         wp_tot += 1
                         if (ra["p_pred"] - rb["p_pred"]) * (ra["p_tgt"] - rb["p_tgt"]) > 0:
                             wp_ok += 1
-                    if ra["has_t"] and rb["has_t"] and min(ra["p_tgt"], rb["p_tgt"]) >= 0.5 and abs(ra["t_tgt"] - rb["t_tgt"]) >= 0.055:
+                    lim_ref = max(1.0, min(float(ra.get("limit_time", 90.0)), float(rb.get("limit_time", 90.0))))
+                    if ra["has_t"] and rb["has_t"] and min(ra["p_tgt"], rb["p_tgt"]) >= 0.5 and abs(ra["t_tgt"] - rb["t_tgt"]) >= (5.0 / lim_ref):
                         sp_tot += 1
                         if (ra["t_pred"] - rb["t_pred"]) * (ra["t_tgt"] - rb["t_tgt"]) > 0:
                             sp_ok += 1
@@ -794,6 +959,7 @@ def warm_start_model_from_checkpoint(
         }
 
     non_emb_loaded = 0
+    diff_emb_summary: dict[str, Any] | None = None
     for key, target_tensor in target_sd.items():
         if key in entity_keys:
             continue
@@ -801,22 +967,118 @@ def warm_start_model_from_checkpoint(
             new_sd[key] = torch.zeros_like(target_tensor)
             continue
         src = old_sd[key]
+        if key == DIFF_EMB_KEY and tuple(src.shape) != tuple(target_tensor.shape):
+            if src.ndim != 2 or target_tensor.ndim != 2 or src.shape[1] != target_tensor.shape[1]:
+                raise ValueError(
+                    f"Warm-start tensor shape mismatch on '{key}': checkpoint={tuple(src.shape)} vs model={tuple(target_tensor.shape)}"
+                )
+            old_rows, new_rows = int(src.shape[0]), int(target_tensor.shape[0])
+            if new_rows < old_rows:
+                raise ValueError(
+                    f"Warm-start cannot shrink '{key}': checkpoint={tuple(src.shape)} vs model={tuple(target_tensor.shape)}"
+                )
+            anchor_idx = min(5, old_rows - 1)
+            expanded = torch.empty_like(target_tensor)
+            expanded[: anchor_idx + 1].copy_(src[: anchor_idx + 1].to(dtype=target_tensor.dtype, device=target_tensor.device))
+            n_tail = new_rows - (anchor_idx + 1)
+            if n_tail > 0:
+                anchor_vec = src[anchor_idx].to(dtype=target_tensor.dtype, device=target_tensor.device)
+                gen = torch.Generator(device="cpu").manual_seed(DIFF_EMB_WARM_START_SEED)
+                noise = torch.randn((n_tail, int(src.shape[1])), generator=gen, dtype=torch.float32) * DIFF_EMB_WARM_START_NOISE_STD
+                expanded[anchor_idx + 1 :].copy_(anchor_vec.unsqueeze(0) + noise.to(dtype=target_tensor.dtype, device=target_tensor.device))
+            new_sd[key] = expanded
+            diff_emb_summary = {
+                "mode": "expanded_from_anchor",
+                "old_rows": old_rows,
+                "new_rows": new_rows,
+                "copied_rows": [0, anchor_idx],
+                "anchored_rows": [anchor_idx + 1, new_rows - 1],
+                "anchor_row": anchor_idx,
+                "noise_std": DIFF_EMB_WARM_START_NOISE_STD,
+                "seed": DIFF_EMB_WARM_START_SEED,
+            }
+            non_emb_loaded += 1
+            continue
         if tuple(src.shape) != tuple(target_tensor.shape):
             raise ValueError(
                 f"Warm-start tensor shape mismatch on '{key}': checkpoint={tuple(src.shape)} vs model={tuple(target_tensor.shape)}"
             )
         new_sd[key] = src.to(dtype=target_tensor.dtype, device=target_tensor.device).clone()
+        if key == DIFF_EMB_KEY:
+            diff_emb_summary = {"mode": "copied_exact", "rows": int(src.shape[0])}
         non_emb_loaded += 1
 
     model.load_state_dict(new_sd, strict=True)
+    source_epi_status = ckpt.get("epistemic_head_status") or ckpt.get("epistemic_head_mode")
     return {
         "checkpoint": str(checkpoint_path),
         "checkpoint_sha256": sha256_file(checkpoint_path),
         "old_catalog_sha256": old_cat_sha,
         "new_catalog_sha256": new_cat_sha,
         "entities": entity_summary,
+        "diff_emb": diff_emb_summary,
         "non_embedding_tensors_loaded": non_emb_loaded,
         "log_temperature_reset": True,
+        "source_epistemic_head_status": source_epi_status,
+    }
+
+
+def _has_trained_epistemic_head(model: TwoTowerBattleCritic, warm_start_info: dict[str, Any] | None) -> bool:
+    if warm_start_info is None:
+        return False
+    if warm_start_info.get("source_epistemic_head_status") in ("neutralized_frozen", "frozen_untrained"):
+        return False
+    return bool(model.tower_b.epistemic_log_std.weight.detach().abs().max().item() > 0.0)
+
+
+def make_identity_bucket_calibration(
+    bucket_cal: dict[str, Any] | None = None,
+    *,
+    bucket_names: tuple[str, ...] = ALL_BUCKETS,
+) -> dict[str, Any]:
+    """Return an identity (T=1.0, bias=0.0) bucket calibration mapping preserving bucket counts."""
+    counts = {}
+    shrinkage = 0.05
+    if isinstance(bucket_cal, dict):
+        shrinkage = float(bucket_cal.get("shrinkage", 0.05))
+        for name, entry in (bucket_cal.get("buckets") or {}).items():
+            if isinstance(entry, dict) and "count" in entry:
+                counts[name] = int(entry["count"])
+    names = tuple(dict.fromkeys((*bucket_names, *counts.keys())))
+    return {
+        "global": {"temperature": 1.0, "bias": 0.0},
+        "buckets": {name: {"temperature": 1.0, "bias": 0.0, "count": counts.get(name, 0)} for name in names},
+        "shrinkage": shrinkage,
+    }
+
+
+def evaluate_bcal_gate(
+    nll_temp_global: float,
+    nll_bcal_global: float,
+    by_diff_nll_temp: dict[str, float],
+    by_diff_nll_bcal: dict[str, float],
+) -> dict[str, Any]:
+    """Gate non-identity bucket_calibration: must beat temp globally AND on >= 3/4 of active difficulties (>=2)."""
+    active_diffs = sorted(set(by_diff_nll_temp) & set(by_diff_nll_bcal), key=lambda k: int(k))
+    global_improved = float(nll_bcal_global) < float(nll_temp_global)
+    improved_diffs = [d for d in active_diffs if float(by_diff_nll_bcal[d]) < float(by_diff_nll_temp[d])]
+    if len(active_diffs) >= 2:
+        required_diffs = int(math.ceil(0.75 * len(active_diffs)))
+        passed = global_improved and (len(improved_diffs) >= required_diffs)
+    else:
+        required_diffs = len(active_diffs)
+        passed = global_improved
+    return {
+        "passed": bool(passed),
+        "action": "keep_bcal" if passed else "identity_bcal",
+        "global_improved": bool(global_improved),
+        "global_nll_temp": float(nll_temp_global),
+        "global_nll_bcal": float(nll_bcal_global),
+        "active_difficulties": active_diffs,
+        "improved_difficulties": improved_diffs,
+        "required_difficulties": required_diffs,
+        "by_difficulty_nll_temp": {d: float(by_diff_nll_temp[d]) for d in active_diffs},
+        "by_difficulty_nll_bcal": {d: float(by_diff_nll_bcal[d]) for d in active_diffs},
     }
 
 
@@ -867,7 +1129,11 @@ def run_train(args) -> None:
     config = CriticConfig.from_dict(raw_cfg, catalog)
 
     print(f"[load] Reading verified data shards from {len(args.samples)} path(s)...")
-    records, data_fp = load_round3_records(args.samples)
+    records, data_fp = load_round3_records(
+        args.samples,
+        expected_catalog_sha256=catalog_sha,
+        expected_db_version=catalog.db_version or None,
+    )
     splits, split_digest = split_by_parent_state(records, seed=args.split_seed)
     print(f"[split] train={len(splits['train']):,} val_select={len(splits['val_select']):,} "
           f"val_calib={len(splits['val_calib']):,} sealed={len(splits['sealed']):,} (quarantined) "
@@ -953,19 +1219,40 @@ def run_train(args) -> None:
         old_catalog = FeatureCatalog.load(args.init_from_catalog)
         warm_start_info = warm_start_model_from_checkpoint(model, args.init_from_checkpoint, old_catalog, catalog)
         u_info = warm_start_info["entities"]["unit"]
+        d_info = warm_start_info.get("diff_emb")
         print(f"[warm-start] Loaded {args.init_from_checkpoint} -> units(copied={u_info['copied']}, "
               f"reindexed={u_info['reindexed']}, new_zeroed={u_info['new_zeroed']}), "
-              f"non_emb_tensors={warm_start_info['non_embedding_tensors_loaded']} (fresh optimizer & LR scheduler)")
+              f"diff_emb={d_info}, non_emb_tensors={warm_start_info['non_embedding_tensors_loaded']} "
+              "(fresh optimizer & LR scheduler)")
 
     epistemic_head_mode = "disabled"
+    epistemic_head_status = "disabled"
     if config.use_v3_heads:
         if config.distill_epistemic_weight > 0.0:
+            if (model.tower_b.epistemic_log_std.weight.detach().abs().max().item() == 0.0
+                    and model.tower_b.epistemic_log_std.bias.detach().min().item() <= -5.99):
+                model.tower_b.epistemic_log_std.reset_parameters()
+                with torch.no_grad():
+                    model.tower_b.epistemic_log_std.bias.fill_(-3.5)
+            for p in model.tower_b.epistemic_log_std.parameters():
+                p.requires_grad = True
             epistemic_head_mode = "distilled"
-        else:
-            epistemic_head_mode = "frozen_warm_start" if warm_start_info is not None else "frozen_untrained"
+            epistemic_head_status = "distilled"
+        elif _has_trained_epistemic_head(model, warm_start_info):
+            epistemic_head_mode = "frozen_warm_start"
+            epistemic_head_status = "frozen_warm_start"
             for p in model.tower_b.epistemic_log_std.parameters():
                 p.requires_grad = False
-            print(f"[epistemic] distill_epistemic_weight=0.0 -> froze tower_b.epistemic_log_std ({epistemic_head_mode})")
+            print(f"[epistemic] distill_epistemic_weight=0.0 -> froze warm-started tower_b.epistemic_log_std ({epistemic_head_status})")
+        else:
+            with torch.no_grad():
+                model.tower_b.epistemic_log_std.weight.zero_()
+                model.tower_b.epistemic_log_std.bias.fill_(-6.0)
+            for p in model.tower_b.epistemic_log_std.parameters():
+                p.requires_grad = False
+            epistemic_head_mode = "neutralized_frozen"
+            epistemic_head_status = "neutralized_frozen"
+            print("[epistemic] un-distilled & no trained warm-start -> neutralized tower_b.epistemic_log_std (w=0, b=-6.0, exp(-6)≈0.00248, frozen)")
 
     trainable_params = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable_params, lr=config.lr, weight_decay=config.weight_decay)
@@ -1023,7 +1310,7 @@ def run_train(args) -> None:
             if args.max_steps and n_steps >= args.max_steps:
                 break
 
-        val_metrics = evaluate_utility_metrics(model, val_sel_loader, device, amp_dtype)
+        val_metrics = evaluate_utility_metrics(model, val_sel_loader, device, amp_dtype, catalog=catalog)
         ep_sec = time.perf_counter() - t_ep
         score = val_metrics["nll"] if args.select_by == "nll" else val_metrics["composite_utility_regret"]
         rec_ep = {
@@ -1051,6 +1338,8 @@ def run_train(args) -> None:
                 "seed": args.seed,
                 "epoch": epoch,
                 "val_metrics": val_metrics,
+                "epistemic_head_mode": epistemic_head_mode,
+                "epistemic_head_status": epistemic_head_status,
                 **({"warm_start": warm_start_info} if warm_start_info is not None else {}),
             }, best_ckpt)
 
@@ -1063,6 +1352,8 @@ def run_train(args) -> None:
             "best_score": best_score,
             "best_epoch": best_epoch,
             "history": history,
+            "epistemic_head_mode": epistemic_head_mode,
+            "epistemic_head_status": epistemic_head_status,
             **({"warm_start": warm_start_info} if warm_start_info is not None else {}),
         }, last_ckpt)
         star = " *BEST*" if improved else ""
@@ -1092,12 +1383,49 @@ def run_train(args) -> None:
     bucket_cal = fit_bucket_calibration(
         torch.cat(cal_logits), torch.cat(cal_targets), cal_buckets, bucket_names=ALL_BUCKETS
     )
-    calib_metrics = evaluate_utility_metrics(model, val_cal_loader, device, amp_dtype)
+    bcal_gate_arg = getattr(args, "bcal_gate", None)
+    use_bcal_gate = (
+        bool(bcal_gate_arg)
+        if bcal_gate_arg is not None
+        else (args.preset.startswith("tw_") or catalog.db_version.lower().startswith("tw"))
+    )
+    bcal_gate_report: dict[str, Any] | None = None
+    bucket_cal_candidate: dict[str, Any] | None = None
+    if use_bcal_gate:
+        sel_pred = _collect_sealed_predictions(model, val_sel_loader, device, amp_dtype, bucket_cal)
+        bcal_gate_report = evaluate_bcal_gate(
+            sel_pred["nll_temp"],
+            sel_pred["nll_bcal"],
+            sel_pred["by_difficulty_nll_temp"],
+            sel_pred["by_difficulty_nll_bcal"],
+        )
+        if not bcal_gate_report["passed"]:
+            bucket_cal_candidate = bucket_cal
+            bucket_cal = make_identity_bucket_calibration(bucket_cal, bucket_names=ALL_BUCKETS)
+            print(
+                f"[bcal-gate] Rejected bucket_calibration on val_select "
+                f"(temp={bcal_gate_report['global_nll_temp']:.5f} vs bcal={bcal_gate_report['global_nll_bcal']:.5f}, "
+                f"improved_diffs={bcal_gate_report['improved_difficulties']}/{bcal_gate_report['active_difficulties']}) "
+                "-> using identity bucket_calibration"
+            )
+        else:
+            print(
+                f"[bcal-gate] Kept bucket_calibration on val_select "
+                f"(temp={bcal_gate_report['global_nll_temp']:.5f} -> bcal={bcal_gate_report['global_nll_bcal']:.5f})"
+            )
+
+    calib_metrics = evaluate_utility_metrics(model, val_cal_loader, device, amp_dtype, catalog=catalog)
     best_state["model"] = model.state_dict()
     best_state["temperature_fit"] = temp_fit
     best_state["bucket_calibration"] = bucket_cal
     best_state["val_calib_metrics"] = calib_metrics
     best_state["history"] = history
+    best_state["epistemic_head_mode"] = epistemic_head_mode
+    best_state["epistemic_head_status"] = epistemic_head_status
+    if bcal_gate_report is not None:
+        best_state["bcal_gate"] = bcal_gate_report
+    if bucket_cal_candidate is not None:
+        best_state["bucket_calibration_candidate"] = bucket_cal_candidate
     _atomic_torch_save(best_state, best_ckpt)
     write_json_atomic(out_dir / "train_summary.json", {
         **{k: provenance[k] for k in ("catalog_sha256", "data_fingerprint", "split_digest", "preset")},
@@ -1105,8 +1433,11 @@ def run_train(args) -> None:
         "best_epoch": best_epoch,
         "best_score": best_score,
         "epistemic_head_mode": epistemic_head_mode,
+        "epistemic_head_status": epistemic_head_status,
         "temperature_fit": temp_fit,
         "bucket_calibration": bucket_cal,
+        **({"bcal_gate": bcal_gate_report} if bcal_gate_report is not None else {}),
+        **({"bucket_calibration_candidate": bucket_cal_candidate} if bucket_cal_candidate is not None else {}),
         "val_select_metrics": best_state["val_metrics"],
         "val_calib_metrics": calib_metrics,
         "history": history,
@@ -1119,7 +1450,11 @@ def run_train(args) -> None:
 def run_make_teacher_targets(args) -> None:
     catalog = FeatureCatalog.load(args.catalog)
     catalog_sha = catalog.catalog_sha256 or catalog.compute_sha256()
-    records, data_fp = load_round3_records(args.samples)
+    records, data_fp = load_round3_records(
+        args.samples,
+        expected_catalog_sha256=catalog_sha,
+        expected_db_version=catalog.db_version or None,
+    )
     splits, split_digest = split_by_parent_state(records, seed=args.split_seed)
 
     device = torch.device(args.device)
@@ -1282,11 +1617,13 @@ def _collect_sealed_predictions(
         if "p_win_epistemic_std" in out:
             epi_list.append(out["p_win_epistemic_std"].float().reshape(-1).cpu())
         n = logits.shape[0]
+        diff_idx = raw.get("difficulty_idx")
         for i in range(n):
             meta_rows.append({
                 "canonical_wave_sig": raw["canonical_wave_sig"][i],
                 "team_sig": raw["team_sig"][i],
                 "bucket": raw["bucket"][i],
+                "difficulty": int(diff_idx[i]) if diff_idx is not None else 0,
                 "gold_known": bool(raw["gold_known"][i]),
                 "has_gold_scaling_relic": bool(raw["has_gold_scaling_relic"][i]),
                 "context_id": raw["context_id"][i],
@@ -1301,12 +1638,17 @@ def _collect_sealed_predictions(
     time_all = torch.cat(time_list, dim=0)
     epi_all = torch.cat(epi_list, dim=0) if epi_list else None
     buckets = [m["bucket"] for m in meta_rows]
+    diff_indices: dict[str, torch.Tensor] = {}
+    for d_val in sorted({m["difficulty"] for m in meta_rows if m["difficulty"] > 0}):
+        idxs = [i for i, m in enumerate(meta_rows) if m["difficulty"] == d_val]
+        if idxs:
+            diff_indices[str(d_val)] = torch.tensor(idxs, dtype=torch.long)
 
     probs_raw = F.softmax(logits_all, dim=-1)
     probs_temp = F.softmax(logits_all / t_val, dim=-1)
     probs_bcal = apply_bucket_calibration(probs_temp, buckets, bucket_cal) if bucket_cal is not None else probs_temp
 
-    def build_eval(probs: torch.Tensor) -> dict[str, Any]:
+    def build_eval(probs: torch.Tensor) -> tuple[dict[str, Any], dict[str, Any], dict[str, float]]:
         eval_rows = []
         p_list = probs.tolist()
         t_list = targets_all.tolist()
@@ -1320,7 +1662,20 @@ def _collect_sealed_predictions(
                 "pred_damage_mean": d_list[i],
                 "pred_win_rem_time": tm_list[i],
             })
-        return evaluate_predictions(eval_rows)
+        pred_eval = evaluate_predictions(eval_rows)
+        diff_eval = evaluate_by_difficulty(eval_rows, buckets=EVAL_BUCKETS)
+        diff_nll = {
+            d_key: _nll_from_probs(probs[idx_t], targets_all[idx_t])
+            for d_key, idx_t in diff_indices.items()
+        }
+        for d_key, nll_val in diff_nll.items():
+            if d_key in diff_eval["by_difficulty"]:
+                diff_eval["by_difficulty"][d_key]["nll"] = nll_val
+        return pred_eval, diff_eval, diff_nll
+
+    eval_raw, diff_raw, diff_nll_raw = build_eval(probs_raw)
+    eval_temp, diff_temp, diff_nll_temp = build_eval(probs_temp)
+    eval_bcal, diff_bcal, diff_nll_bcal = build_eval(probs_bcal)
 
     return {
         "nll_raw": _nll_from_probs(probs_raw, targets_all),
@@ -1332,9 +1687,18 @@ def _collect_sealed_predictions(
         "targets": targets_all,
         "buckets": buckets,
         "epi": epi_all,
-        "eval_raw": build_eval(probs_raw),
-        "eval_temp": build_eval(probs_temp),
-        "eval_bcal": build_eval(probs_bcal),
+        "eval_raw": eval_raw,
+        "eval_temp": eval_temp,
+        "eval_bcal": eval_bcal,
+        "by_difficulty_raw": diff_raw["by_difficulty"],
+        "by_difficulty_temp": diff_temp["by_difficulty"],
+        "by_difficulty_bcal": diff_bcal["by_difficulty"],
+        "by_difficulty_bucket_raw": diff_raw["by_difficulty_bucket"],
+        "by_difficulty_bucket_temp": diff_temp["by_difficulty_bucket"],
+        "by_difficulty_bucket_bcal": diff_bcal["by_difficulty_bucket"],
+        "by_difficulty_nll_raw": diff_nll_raw,
+        "by_difficulty_nll_temp": diff_nll_temp,
+        "by_difficulty_nll_bcal": diff_nll_bcal,
     }
 
 
@@ -1342,7 +1706,11 @@ def _collect_sealed_predictions(
 def run_eval(args) -> dict[str, Any]:
     catalog = FeatureCatalog.load(args.catalog)
     catalog_sha = catalog.catalog_sha256 or catalog.compute_sha256()
-    records, data_fp = load_round3_records(args.samples)
+    records, data_fp = load_round3_records(
+        args.samples,
+        expected_catalog_sha256=catalog_sha,
+        expected_db_version=catalog.db_version or None,
+    )
     splits, split_digest = split_by_parent_state(records, seed=args.split_seed)
     sealed_recs = splits["sealed"]
     if not sealed_recs:
@@ -1380,10 +1748,10 @@ def run_eval(args) -> dict[str, Any]:
         Round3Dataset(catalog, sealed_recs, config, training=False),
         batch_size=bs, shuffle=False, collate_fn=collate_battle_batch, num_workers=nw,
     )
-    sealed_utility = evaluate_utility_metrics(model, sealed_loader, device, amp_dtype)
+    sealed_utility = evaluate_utility_metrics(model, sealed_loader, device, amp_dtype, catalog=catalog)
     full_pred = _collect_sealed_predictions(model, sealed_loader, device, amp_dtype, bucket_cal)
 
-    # Identify S4 sealed rows (prefer explicit r4_set_s4_eval / non-unknown_normal rows so both S4 and R4 SET work cleanly)
+    # Identify S4 / non-unknown_normal sealed rows (prefer explicit r4_set_s4_eval on CN, else all non-unknown_normal)
     s4_explicit = [r for r in sealed_recs if r["sample"].round_id == "r4_set_s4_eval"]
     s4_recs = s4_explicit if s4_explicit else [r for r in sealed_recs if r["sample"].bucket != "unknown_normal"]
     if s4_recs:
@@ -1401,6 +1769,27 @@ def run_eval(args) -> dict[str, Any]:
     else:
         s4_pred = full_pred
         s4_masked = None
+
+    by_diff_raw = {k: dict(v) for k, v in s4_pred["by_difficulty_raw"].items()}
+    by_diff_temp = {k: dict(v) for k, v in s4_pred["by_difficulty_temp"].items()}
+    by_diff_bcal = {k: dict(v) for k, v in s4_pred["by_difficulty_bcal"].items()}
+    if s4_masked is not None:
+        for d_map, m_key in (
+            (by_diff_raw, "by_difficulty_nll_raw"),
+            (by_diff_temp, "by_difficulty_nll_temp"),
+            (by_diff_bcal, "by_difficulty_nll_bcal"),
+        ):
+            for d_key, m_nll in s4_masked[m_key].items():
+                if d_key in d_map and "nll" in d_map[d_key]:
+                    d_map[d_key]["gold_masked_nll"] = m_nll
+                    d_map[d_key]["gold_masked_delta_nll"] = float(m_nll - d_map[d_key]["nll"])
+
+    bcal_gate = evaluate_bcal_gate(
+        s4_pred["nll_temp"],
+        s4_pred["nll_bcal"],
+        s4_pred["by_difficulty_nll_temp"],
+        s4_pred["by_difficulty_nll_bcal"],
+    )
 
     epistemic_summary: dict[str, Any] | None = None
     if full_pred["epi"] is not None:
@@ -1443,6 +1832,7 @@ def run_eval(args) -> dict[str, Any]:
         "s4_sealed_count": len(s4_recs),
         "by_round": dict(Counter(r["sample"].round_id for r in sealed_recs)),
         "by_bucket": dict(Counter(r["sample"].bucket for r in sealed_recs)),
+        "by_difficulty_counts": {str(k): v for k, v in sorted(Counter(int(r["sample"].difficulty) for r in sealed_recs).items())},
         "temperature": temperature,
         "nll_raw": full_pred["nll_raw"],
         "nll_temp": full_pred["nll_temp"],
@@ -1454,12 +1844,31 @@ def run_eval(args) -> dict[str, Any]:
         "s4_eval_raw": s4_pred["eval_raw"],
         "s4_eval_temp": s4_pred["eval_temp"],
         "s4_eval_bcal": s4_pred["eval_bcal"],
+        "by_difficulty": {
+            "raw": by_diff_raw,
+            "temp": by_diff_temp,
+            "bcal": by_diff_bcal,
+        },
+        "by_difficulty_bucket": {
+            "raw": s4_pred["by_difficulty_bucket_raw"],
+            "temp": s4_pred["by_difficulty_bucket_temp"],
+            "bcal": s4_pred["by_difficulty_bucket_bcal"],
+        },
+        "bcal_gate": bcal_gate,
     }
+    if getattr(args, "bcal_gate", False):
+        report["recommended_bucket_calibration"] = (
+            bucket_cal if (bcal_gate["passed"] and bucket_cal is not None)
+            else make_identity_bucket_calibration(bucket_cal, bucket_names=ALL_BUCKETS)
+        )
     if s4_masked is not None:
         report.update({
             "s4_gold_masked_nll_raw": s4_masked["nll_raw"],
             "s4_gold_masked_nll_temp": s4_masked["nll_temp"],
             "s4_gold_masked_nll_bcal": s4_masked["nll_bcal"],
+            "s4_gold_masked_delta_nll_raw": float(s4_masked["nll_raw"] - s4_pred["nll_raw"]),
+            "s4_gold_masked_delta_nll_temp": float(s4_masked["nll_temp"] - s4_pred["nll_temp"]),
+            "s4_gold_masked_delta_nll_bcal": float(s4_masked["nll_bcal"] - s4_pred["nll_bcal"]),
             "s4_gold_masked_raw_global": s4_masked["eval_raw"]["global"],
             "s4_gold_masked_temp_global": s4_masked["eval_temp"]["global"],
             "s4_gold_masked_bcal_global": s4_masked["eval_bcal"]["global"],
@@ -1474,6 +1883,7 @@ def run_eval(args) -> dict[str, Any]:
     print(
         f"[eval] sealed={len(sealed_recs):,} (s4={len(s4_recs):,}) | "
         f"nll raw/temp/bcal={report['nll_raw']:.5f}/{report['nll_temp']:.5f}/{report['nll_bcal']:.5f} | "
+        f"bcal_gate={bcal_gate['action']} | "
         f"s4_bcal auroc={g_bcal['auroc']} brier={g_bcal['brier_win']} ece={g_bcal['ece_15']} -> {args.out}"
     )
     return report
@@ -1484,46 +1894,94 @@ def run_export(args) -> None:
 
     catalog = FeatureCatalog.load(args.catalog)
     out_dir = Path(args.out_dir)
+    bundle_id = getattr(args, "bundle_id", None)
+    if bundle_id and catalog.db_version.lower().startswith("tw") and STANDALONE_CN_TOKEN_RE.search(bundle_id):
+        raise ValueError(f"TW bundle_id must not contain standalone 'cn' token: {bundle_id!r}")
+
     ckpt_state = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
-    manifest = export_onnx(args.checkpoint, catalog, out_dir)
-    total_bytes = sum((out_dir / n).stat().st_size for n in ("tower_a.onnx", "tower_b.onnx"))
-    max_bytes = int(getattr(args, "max_onnx_bytes", 0) or 0)
-    if max_bytes > 0 and total_bytes >= max_bytes:
-        raise ValueError(f"Exported ONNX towers ({total_bytes:,} B) exceed gate (< {max_bytes:,} B)")
-    if float(manifest["validation"]["max_abs_diff"]) >= 1e-4:
-        raise ValueError(f"ONNX max_abs_diff ({manifest['validation']['max_abs_diff']}) >= 1e-4")
+    eval_report_data = (
+        json.loads(Path(args.eval_report).read_text(encoding="utf-8"))
+        if getattr(args, "eval_report", None) is not None else None
+    )
+    export_params = inspect.signature(export_onnx).parameters
+    export_kwargs: dict[str, Any] = {}
+    if bundle_id and "bundle_id" in export_params:
+        export_kwargs["bundle_id"] = bundle_id
 
-    shutil.copy2(args.catalog, out_dir / "feature_pack.json")
-    eval_summary = {
-        "format": manifest["format"],
-        "preset": ckpt_state.get("preset"),
-        "seed": ckpt_state.get("seed"),
-        "best_epoch": ckpt_state.get("epoch"),
-        "checkpoint_sha256": sha256_file(args.checkpoint),
-        "catalog_sha256": catalog.catalog_sha256 or catalog.compute_sha256(),
-        "data_fingerprint": ckpt_state.get("data_fingerprint"),
-        "split_digest": ckpt_state.get("split_digest"),
-        "temperature_fit": ckpt_state.get("temperature_fit"),
-        "bucket_calibration": ckpt_state.get("bucket_calibration"),
-        "val_select_metrics": ckpt_state.get("val_metrics"),
-        "val_calib_metrics": ckpt_state.get("val_calib_metrics"),
-        "onnx_validation": manifest["validation"],
-        "onnx_total_bytes": total_bytes,
-    }
-    if ckpt_state.get("warm_start") is not None:
-        eval_summary["warm_start"] = ckpt_state["warm_start"]
-    if getattr(args, "eval_report", None) is not None:
-        eval_summary["sealed_eval_report"] = json.loads(Path(args.eval_report).read_text(encoding="utf-8"))
-    write_json_atomic(out_dir / "eval_summary.json", eval_summary)
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out_dir.parent, prefix=f".{out_dir.name}.export.") as staging:
+        stage_dir = Path(staging)
+        manifest = export_onnx(args.checkpoint, catalog, stage_dir, **export_kwargs)
+        total_bytes = sum((stage_dir / n).stat().st_size for n in ("tower_a.onnx", "tower_b.onnx"))
+        max_bytes = int(getattr(args, "max_onnx_bytes", 0) or 0)
+        if max_bytes > 0 and total_bytes >= max_bytes:
+            raise ValueError(f"Exported ONNX towers ({total_bytes:,} B) exceed gate (< {max_bytes:,} B)")
+        if float(manifest["validation"]["max_abs_diff"]) >= 1e-4:
+            raise ValueError(f"ONNX max_abs_diff ({manifest['validation']['max_abs_diff']}) >= 1e-4")
 
-    bundle_files = ("tower_a.onnx", "tower_b.onnx", "manifest.json", "golden_io.json",
-                    "feature_pack.json", "eval_summary.json")
-    sums_lines = [f"{sha256_file(out_dir / name)}  {name}" for name in bundle_files]
+        manifest_modified = False
+        if bundle_id and "bundle_id" not in manifest:
+            manifest["bundle_id"] = bundle_id
+            manifest_modified = True
+        if catalog.db_version and "db_version" not in manifest:
+            manifest["db_version"] = catalog.db_version
+            manifest_modified = True
+        effective_bcal = ckpt_state.get("bucket_calibration")
+        if (getattr(args, "bcal_gate", False)
+                and eval_report_data is not None
+                and isinstance(eval_report_data.get("bcal_gate"), dict)
+                and not eval_report_data["bcal_gate"].get("passed", True)):
+            effective_bcal = make_identity_bucket_calibration(
+                manifest.get("tower_b", {}).get("bucket_calibration") or effective_bcal,
+                bucket_names=ALL_BUCKETS,
+            )
+            manifest.setdefault("tower_b", {})["bucket_calibration"] = effective_bcal
+            manifest_modified = True
+        if manifest_modified:
+            write_json_atomic(stage_dir / "manifest.json", manifest)
+
+        shutil.copy2(args.catalog, stage_dir / "feature_pack.json")
+        eval_summary: dict[str, Any] = {
+            "format": manifest["format"],
+            "preset": ckpt_state.get("preset"),
+            "seed": ckpt_state.get("seed"),
+            "best_epoch": ckpt_state.get("epoch"),
+            "checkpoint_sha256": sha256_file(args.checkpoint),
+            "catalog_sha256": catalog.catalog_sha256 or catalog.compute_sha256(),
+            "data_fingerprint": ckpt_state.get("data_fingerprint"),
+            "split_digest": ckpt_state.get("split_digest"),
+            "temperature_fit": ckpt_state.get("temperature_fit"),
+            "bucket_calibration": effective_bcal,
+            "val_select_metrics": ckpt_state.get("val_metrics"),
+            "val_calib_metrics": ckpt_state.get("val_calib_metrics"),
+            "onnx_validation": manifest["validation"],
+            "onnx_total_bytes": total_bytes,
+        }
+        if bundle_id:
+            eval_summary["bundle_id"] = bundle_id
+        if catalog.db_version:
+            eval_summary["db_version"] = catalog.db_version
+        if ckpt_state.get("epistemic_head_status") is not None:
+            eval_summary["epistemic_head_status"] = ckpt_state["epistemic_head_status"]
+        if ckpt_state.get("bcal_gate") is not None:
+            eval_summary["bcal_gate"] = ckpt_state["bcal_gate"]
+        if ckpt_state.get("warm_start") is not None:
+            eval_summary["warm_start"] = ckpt_state["warm_start"]
+        if eval_report_data is not None:
+            eval_summary["sealed_eval_report"] = eval_report_data
+        write_json_atomic(stage_dir / "eval_summary.json", eval_summary)
+
+        bundle_files = ("tower_a.onnx", "tower_b.onnx", "manifest.json", "golden_io.json",
+                        "feature_pack.json", "eval_summary.json")
+        sums_lines = [f"{sha256_file(stage_dir / name)}  {name}" for name in bundle_files]
+        sums_stage = stage_dir / "SHA256SUMS.txt"
+        sums_stage.write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
+
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for name in (*bundle_files, "SHA256SUMS.txt"):
+            os.replace(stage_dir / name, out_dir / name)
+
     sums_path = out_dir / "SHA256SUMS.txt"
-    tmp_sums = sums_path.with_suffix(f".txt.tmp.{os.getpid()}")
-    tmp_sums.write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
-    os.replace(tmp_sums, sums_path)
-
     total_mb = total_bytes / (1024 * 1024)
     print(f"[export] format={manifest['format']} total={total_bytes:,} B ({total_mb:.2f} MiB) "
           f"max_abs_diff={manifest['validation']['max_abs_diff']:.3e} "
@@ -1562,6 +2020,8 @@ def main(argv: list[str] | None = None) -> int:
                       help="Warm-start model weights from an earlier checkpoint using ID-based embedding remapping")
     p_tr.add_argument("--init-from-catalog", type=Path, default=None,
                       help="Feature pack JSON matching --init-from-checkpoint (required with --init-from-checkpoint)")
+    p_tr.add_argument("--bcal-gate", action=argparse.BooleanOptionalAction, default=None,
+                      help="Gate non-identity bucket_calibration out-of-sample on val_select (default: auto-on for TW, off for CN)")
 
     p_tt = sub.add_parser("make-teacher-targets")
     p_tt.add_argument("--catalog", type=Path, required=True)
@@ -1586,15 +2046,21 @@ def main(argv: list[str] | None = None) -> int:
     p_ev.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     p_ev.add_argument("--amp-dtype", choices=("bf16", "fp16", "none"), default="bf16")
     p_ev.add_argument("--allow-split-mismatch", action="store_true")
+    p_ev.add_argument("--bcal-gate", action="store_true",
+                      help="Emit recommended_bucket_calibration using the sealed NLL global + >=3/4 difficulty gate")
 
     p_ex = sub.add_parser("export")
     p_ex.add_argument("--catalog", type=Path, required=True)
     p_ex.add_argument("--checkpoint", type=Path, required=True)
     p_ex.add_argument("--out-dir", type=Path, required=True)
+    p_ex.add_argument("--bundle-id", type=str, default=None,
+                      help="Optional bundle identifier written into manifest.json & eval_summary.json (TW forbids standalone 'cn')")
     p_ex.add_argument("--max-onnx-bytes", type=int, default=0,
                       help="Optional hard upper bound on tower_a.onnx + tower_b.onnx bytes (e.g. 10000000)")
     p_ex.add_argument("--eval-report", type=Path, default=None,
                       help="Optional sealed eval JSON report to embed in eval_summary.json")
+    p_ex.add_argument("--bcal-gate", action="store_true",
+                      help="With --eval-report, fall back to identity bucket_calibration in manifest.json when sealed bcal_gate fails")
 
     args = ap.parse_args(argv)
     if args.mode == "train":

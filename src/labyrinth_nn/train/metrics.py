@@ -35,6 +35,7 @@ class _Record:
     gold: bool
     context_id: str = ""
     has_gold_scaling_relic: bool = False
+    difficulty: int = 0
 
     @classmethod
     def read(cls, row: Mapping[str, Any]) -> _Record:
@@ -48,9 +49,12 @@ class _Record:
         time = None
         if _scalar(row["has_win_target"]):
             time = abs(_scalar(row["pred_win_rem_time"]) - _scalar(row["target_win_rem_time"]))
+        raw_diff = row.get("difficulty")
+        difficulty = int(_scalar(raw_diff)) if raw_diff is not None else 0
         return cls(pred, target, damage, time, str(row["canonical_wave_sig"]),
                    str(row.get("team_sig", "")), str(row["bucket"]), bool(_scalar(row["gold_known"])),
-                   str(row.get("context_id") or ""), bool(_scalar(row.get("has_gold_scaling_relic", False))))
+                   str(row.get("context_id") or ""), bool(_scalar(row.get("has_gold_scaling_relic", False))),
+                   difficulty)
 
 
 def _auc(rows: list[_Record]) -> float | None:
@@ -138,3 +142,28 @@ def evaluate_predictions(records: Iterable[Mapping[str, Any]]) -> dict[str, Any]
             "gold_scaling_relic": _metrics([row for row in rows if row.has_gold_scaling_relic]),
         },
     }
+
+
+def evaluate_by_difficulty(
+    records: Iterable[Mapping[str, Any]],
+    *,
+    buckets: Iterable[str] = EVAL_BUCKETS,
+) -> dict[str, Any]:
+    """Slice metrics by integer difficulty and by difficulty x bucket (preserving EVAL_BUCKETS compat)."""
+    bucket_names = tuple(buckets)
+    rows = [_Record.read(record) for record in records]
+    by_diff: dict[int, list[_Record]] = defaultdict(list)
+    for row in rows:
+        if row.difficulty > 0:
+            by_diff[row.difficulty].append(row)
+    diff_summary: dict[str, dict[str, int | float | None]] = {}
+    diff_bucket_summary: dict[str, dict[str, dict[str, int | float | None]]] = {}
+    for diff in sorted(by_diff):
+        d_rows = by_diff[diff]
+        key = str(diff)
+        diff_summary[key] = _metrics(d_rows)
+        grouped = defaultdict(list)
+        for r in d_rows:
+            grouped[r.bucket].append(r)
+        diff_bucket_summary[key] = {name: _metrics(grouped[name]) for name in bucket_names}
+    return {"by_difficulty": diff_summary, "by_difficulty_bucket": diff_bucket_summary}
