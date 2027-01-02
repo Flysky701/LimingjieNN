@@ -6,7 +6,7 @@
 Path B 官方结算分规划参考实现与 ONNX 模型发布仓库。
 
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square)](pyproject.toml)
-[![ONNX Protocol](https://img.shields.io/badge/Export-ONNX_v3_%28opset_17%29-EE4C2C?style=flat-square)](models/r3_v3_a128_b128_dist4_s45/README.md)
+[![ONNX Protocol](https://img.shields.io/badge/Export-ONNX_v3_%28opset_17%29-EE4C2C?style=flat-square)](models/r4_cn_set_v3_a128_b128_s45/README.md)
 [![Bundle Budget](https://img.shields.io/badge/Dual--Tower-%3C10_MB-6952d5?style=flat-square)](#已发布模型)
 [![Companion Repo](https://img.shields.io/badge/Desktop-LimingjieDesktop-2ea44f?style=flat-square)](https://github.com/Flysky701/LimingjieDesktop)
 [![License: CC BY-NC-SA 4.0](https://img.shields.io/badge/License-CC_BY--NC--SA_4.0-D97706?style=flat-square)](LICENSE)
@@ -22,11 +22,12 @@ Path B 官方结算分规划参考实现与 ONNX 模型发布仓库。
 
 | 发布包 | 协议版本 | 状态 | 核心特性与实测表现 | 体量与 CPU 延迟 | 详情 |
 | --- | --- | --- | --- | --- | --- |
-| **`r3_v3_a128_b128_dist4_s45`**（Round 3） | `limingjie_twotower_onnx_v3` | **桌面默认内置** | schema v2 角色 / 敌人 / 遗物特征 **49 / 14 / 24** 维；8-Query 遗物池化、跨环境注意力重排、分桶校准，新增速度契合分、普通关卡四簇胜率、余时离散度与胜率认知不确定性；256 场景确认胜率 **79.20%**（高难 Suite 2 **66.96%**），S4 封存 AUROC **0.98954** / 胜率 Brier **0.03668** | 双塔 **9,957,161 字节**（9.50 MiB）<br>512 候选估算 **p95 53.96 ms** | [发布说明](models/r3_v3_a128_b128_dist4_s45/README.md) |
+| **`r4_cn_set_v3_a128_b128_s45`**（Round 4 · CN SET） | `limingjie_twotower_onnx_v3` | **最新 CN `202612111840` 纯 SET 发布** | 国服 `202612111840` 纯 SET（310 角色全解锁，schema v2 **49 / 14 / 24** 维）；R3 按 ID 热启 + 5 阶段 48.9 万行 / 196 万子局纯 SET 重训；256 场景纯 SET 确认胜率 **91.44%**（Suite 1 **99.22%** / 0 Regret，估值 MAE **0.0345** vs R3 `0.1336`），纯 SET S4 封存 AUROC **0.9865** / ECE **0.0152**（temp） | 双塔 **9,958,185 字节**（9.50 MiB）<br>512 候选估算 **p95 66.16 ms** | [发布说明](models/r4_cn_set_v3_a128_b128_s45/README.md) |
+| `r3_v3_a128_b128_dist4_s45`（Round 3 · AUTO） | `limingjie_twotower_onnx_v3` | 历史兼容（原桌面默认） | 国服 `202611131613` AUTO 蒸馏学生；schema v2 角色 / 敌人 / 遗物特征 **49 / 14 / 24** 维；8-Query 遗物池化、跨环境注意力重排、分桶校准，新增速度契合分、普通关卡四簇胜率、余时离散度与胜率认知不确定性；256 场景 AUTO 确认胜率 **79.20%**（高难 Suite 2 **66.96%**），S4 封存 AUROC **0.98954** / 胜率 Brier **0.03668** | 双塔 **9,957,161 字节**（9.50 MiB）<br>512 候选估算 **p95 53.96 ms** | [发布说明](models/r3_v3_a128_b128_dist4_s45/README.md) |
 | `r2b_cross_vpi_seed43`（Round 2b） | `limingjie_twotower_onnx_v2` | 历史兼容 | Cross-Rerank + 4-Query 遗物池化 + `state_value`（VPI）头与组内成对排序损失；256 场景确认胜率 **79.45%**（相对 v1 **+7.04 pp**）、Regret **0.0454**（-60.8%）、高难残局估值 MAE **0.0485** | 双塔 **9.078 MiB**<br>512 候选 **p95 53.16 ms** | [发布说明](models/r2b_cross_vpi_seed43/README.md) |
 | `s4_m2b_r1_seed43`（Round 1） | `limingjie_twotower_onnx_v1` | 基线兼容 | 国服锁库 `202611131613`（5 层 D5）单模型基线；S5 32k 全局 AUROC **0.9914**、胜率 ECE **0.0085** | 双塔 **7.915 MiB**<br>512 候选 **p95 53.54 ms** | [发布说明](models/s4_m2b_r1_seed43/README.md) |
 
-> `LimingjieDesktop` 的 `BattleOnnxBundle` 已同时兼容 `v1` / `v2` / `v3` 三代 ONNX 协议，发布打包默认内置 **`r3_v3_a128_b128_dist4_s45`** 并逐文件校验 SHA-256；未启用或校验失败时自动回退规则评分。
+> `LimingjieDesktop` 的 `BattleOnnxBundle` 已同时兼容 `v1` / `v2` / `v3` 三代 ONNX 协议，最新国服 `202612111840` 纯 SET 发布包为 **`r4_cn_set_v3_a128_b128_s45`**（见其[桌面端 4 处接入清单](models/r4_cn_set_v3_a128_b128_s45/README.md#数值验收与桌面端接入清单)，打包逐文件校验 SHA-256；未启用或校验失败时自动回退规则评分）。
 
 ## 核心架构
 
@@ -70,7 +71,8 @@ LimingjieNN/
 ├── configs/                         # 采样、模拟与多档模型训练配置
 ├── docs/                            # AGENT_SUPERVISION_RULES.md 等规则文档
 ├── models/
-│   ├── r3_v3_a128_b128_dist4_s45/   # Round 3 ONNX v3 发布包（桌面端默认内置）
+│   ├── r4_cn_set_v3_a128_b128_s45/  # Round 4 CN 202612111840 纯 SET ONNX v3 最新发布包
+│   ├── r3_v3_a128_b128_dist4_s45/   # Round 3 ONNX v3 发布包（AUTO 202611131613）
 │   ├── r2b_cross_vpi_seed43/        # Round 2b ONNX v2 发布包
 │   └── s4_m2b_r1_seed43/            # Round 1 ONNX v1 基线发布包
 ├── notebooks/                       # Colab 端到端训练流水线 Notebook
@@ -155,7 +157,8 @@ python -m labyrinth_nn.catalog.compare_catalogs `
 
 | 文档 | 说明 |
 | --- | --- |
-| [r3_v3_a128_b128_dist4_s45 发布说明](models/r3_v3_a128_b128_dist4_s45/README.md) | 当前桌面端内置 ONNX v3 模型的张量契约、分桶校准、A/B 基准与校验清单 |
+| [r4_cn_set_v3_a128_b128_s45 发布说明](models/r4_cn_set_v3_a128_b128_s45/README.md) | 最新国服 `202612111840` 纯 SET ONNX v3 发布包、封存/A/B 基准与桌面接入清单 |
+| [r3_v3_a128_b128_dist4_s45 发布说明](models/r3_v3_a128_b128_dist4_s45/README.md) | Round 3（AUTO `202611131613`）ONNX v3 模型的张量契约、分桶校准、A/B 基准与校验清单 |
 | [r2b_cross_vpi_seed43 发布说明](models/r2b_cross_vpi_seed43/README.md) | ONNX v2（Cross-Rerank + VPI）发布包指标与契约说明 |
 | [s4_m2b_r1_seed43 发布说明](models/s4_m2b_r1_seed43/README.md) | ONNX v1 单模型基线发布包说明 |
 | [云端训练与自动监督任务书](TASK.md) | 云端目录约定、各轮基线记录、封存发布门禁与算力储备 |

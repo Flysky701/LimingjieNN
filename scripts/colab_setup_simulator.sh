@@ -81,10 +81,11 @@ fi
 
 mkdir -p "$CACHE_DIR" "$WORK_DIR"
 
-# 1) Install minimal Ubuntu shared libs if missing (best-effort on Colab)
+# 1) Install minimal Ubuntu shared libs if missing (best-effort on Colab;
+#    PCRCalculator master Mono.Data.Sqlite requires unversioned libsqlite3.so from libsqlite3-dev)
 if command -v apt-get >/dev/null 2>&1; then
-  if ! ldconfig -p 2>/dev/null | grep -q 'libsqlite3\.so'; then
-    apt-get update -qq && apt-get install -y -qq libsqlite3-0 libicu-dev unzip curl >/dev/null || true
+  if ! ldconfig -p 2>/dev/null | grep -qE 'libsqlite3\.so[[:space:]]' && [[ ! -e /usr/lib/x86_64-linux-gnu/libsqlite3.so ]]; then
+    apt-get update -qq && apt-get install -y -qq libsqlite3-0 libsqlite3-dev libicu-dev unzip curl >/dev/null || true
   fi
 fi
 

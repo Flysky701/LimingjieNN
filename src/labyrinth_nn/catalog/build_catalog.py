@@ -88,12 +88,6 @@ def _standardize(values: tuple[float, ...], norms: list[tuple[float, float]]) ->
 def _action_flags(action: Row) -> tuple[bool, ...]:
     kind = _number(action, "action_type")
     detail = _number(action, "action_detail_1")
-    desc = str(action.get("description") or "").upper()
-    drain_description = (
-        any(word in desc for word in ("减少", "降低", "削减"))
-        and any(word in desc for word in ("技能值", "TP"))
-        and not any(word in desc for word in ("降低量", "降低效果量"))
-    )
     return (
         kind in {9, 79, 110, 128, 129},
         kind in {11, 12, 13, 61, 62, 69, 116},
@@ -101,7 +95,7 @@ def _action_flags(action: Row) -> tuple[bool, ...]:
         kind in {20, 116},
         kind in {2, 3, 52, 55},
         (kind == 16 and detail != 2) or kind in {48, 96},
-        (kind == 16 and detail == 2) or drain_description,
+        kind == 16 and detail == 2,
         kind in {4, 37, 48},
         kind in {49, 58},
         kind in {1, 36} and (_number(action, "target_range") > 0

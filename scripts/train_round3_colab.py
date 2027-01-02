@@ -24,12 +24,14 @@ import random
 import shutil
 import sys
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from torch.utils.data import DataLoader, Sampler
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -42,14 +44,34 @@ from labyrinth_nn.data.dataset import build_vocab_maps, collate_battle_batch, fe
 from labyrinth_nn.data.sample_schema import BattleSample, OUTCOME_WIN
 from labyrinth_nn.models.critic import CriticConfig, TwoTowerBattleCritic, TwoTowerEnsemble
 from labyrinth_nn.train.losses import (
+    apply_bucket_calibration,
     batch_to_device,
     compute_critic_loss,
     fit_bucket_calibration,
     fit_temperature,
 )
+from labyrinth_nn.train.metrics import evaluate_predictions
 
 ALL_BUCKETS = ("normal", "unknown_normal", "other_ex", "robot_ex", "special_dual_ex", "boss_3f_d5", "boss_5f_d5")
 SPLIT_RANK = {"train": 0, "val": 1, "val_select": 2, "val_calib": 3, "sealed": 4}
+KNOWN_STAGE_MANIFESTS = (
+    "stage3a.manifest.json",
+    "stage3an.manifest.json",
+    "stage3b.manifest.json",
+    "relabel_3a.manifest.json",
+    "relabel_3an.manifest.json",
+    "explore_set.manifest.json",
+    "new_units.manifest.json",
+    "s4_eval.manifest.json",
+)
+AREA_ROLLOUT_ROUNDS = frozenset({"r3an", "r4_set_3an"})
+CONTRAST_GROUP_ROUNDS = frozenset({"r3a", "r3b", "r4_set_3a", "r4_set_explore", "r4_set_new_units"})
+ENTITY_EMBEDDING_SPECS = (
+    ("tower_a.unit_emb.weight", "unit_to_idx", "unit"),
+    ("tower_a.enemy_emb.weight", "enemy_to_idx", "enemy"),
+    ("tower_a.quest_emb.weight", "quest_to_idx", "quest"),
+    ("tower_a.relic_emb.weight", "relic_to_idx", "relic"),
+)
 
 PRESETS: dict[str, dict[str, Any]] = {
     "diag_old_loss": {
@@ -254,8 +276,7 @@ def _iter_verified_source_rows(paths: list[Path]) -> tuple[list[dict[str, Any]],
                 all_rows.extend(s4_rows)
                 fingerprints.extend(s4_fp)
                 continue
-            r3_manifests = [p / n for n in ("stage3a.manifest.json", "stage3an.manifest.json", "stage3b.manifest.json")
-                            if (p / n).is_file()]
+            r3_manifests = [p / n for n in KNOWN_STAGE_MANIFESTS if (p / n).is_file()]
             if r3_manifests:
                 for mp in r3_manifests:
                     m = json.loads(mp.read_text(encoding="utf-8"))
@@ -505,7 +526,7 @@ class Round3Dataset:
         if rec.get("outcome_probs_exact") is not None:
             row["outcome_probs_target"] = [float(x) for x in rec["outcome_probs_exact"]]
         # Explicit reliability weight: cap area rollouts at 1.5 and multi-seed single quests at [0.7, 2.0]
-        if sample.round_id == "r3an":
+        if sample.round_id in AREA_ROLLOUT_ROUNDS:
             row["sample_reliability_weight"] = 1.5
         else:
             n_runs = rec.get("n_runs", 1)
@@ -558,7 +579,7 @@ class ContextGroupedBatchSampler(Sampler[list[int]]):
         self.units: list[list[int]] = []
         for cid, idxs in groups.items():
             rd = records[idxs[0]]["sample"].round_id
-            rep = r3an_upsample if rd == "r3an" else (r3a_upsample if rd in ("r3a", "r3b") else 1)
+            rep = r3an_upsample if rd in AREA_ROLLOUT_ROUNDS else (r3a_upsample if rd in CONTRAST_GROUP_ROUNDS else 1)
             for _ in range(rep):
                 self.units.append(idxs)
         for i in range(0, len(singles), 8):
@@ -695,6 +716,110 @@ def evaluate_utility_metrics(
     }
 
 
+def warm_start_model_from_checkpoint(
+    model: TwoTowerBattleCritic,
+    checkpoint_path: Path,
+    old_catalog: FeatureCatalog,
+    new_catalog: FeatureCatalog,
+) -> dict[str, Any]:
+    """Load compatible weights from an earlier checkpoint, remapping entity embeddings strictly by ID.
+
+    Existing entity rows (unit/enemy/quest/relic) are copied from old_map[entity_id] -> new_map[entity_id],
+    so insertions that shift downstream indices remain exact. Newly added entity rows are explicitly zeroed
+    so their representations start purely from their static feature projections. The post-hoc calibration
+    buffer ``log_temperature`` is reset to 0.0 (T=1.0) for the new training run.
+    """
+    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    if not isinstance(ckpt, dict) or "model" not in ckpt:
+        raise ValueError(f"Warm-start checkpoint missing 'model' state_dict: {checkpoint_path}")
+
+    old_cat_sha = old_catalog.catalog_sha256 or old_catalog.compute_sha256()
+    new_cat_sha = new_catalog.catalog_sha256 or new_catalog.compute_sha256()
+    if ckpt.get("catalog_sha256") and ckpt["catalog_sha256"] != old_cat_sha:
+        raise ValueError(
+            f"Warm-start --init-from-catalog SHA-256 ({old_cat_sha}) does not match "
+            f"checkpoint catalog_sha256 ({ckpt['catalog_sha256']})"
+        )
+    if old_catalog.schema_version != new_catalog.schema_version:
+        raise ValueError(
+            f"Warm-start schema_version mismatch: old={old_catalog.schema_version} vs new={new_catalog.schema_version}"
+        )
+    for attr in ("unit_feat_names", "enemy_feat_names", "relic_feat_names"):
+        if getattr(old_catalog, attr) != getattr(new_catalog, attr):
+            raise ValueError(f"Warm-start feature layout mismatch on {attr}")
+
+    old_sd: dict[str, torch.Tensor] = ckpt["model"]
+    target_sd = model.state_dict()
+    missing = set(target_sd) - set(old_sd)
+    unexpected = set(old_sd) - set(target_sd)
+    if missing or unexpected:
+        raise ValueError(
+            f"Warm-start checkpoint architecture mismatch: missing={sorted(missing)}, unexpected={sorted(unexpected)}"
+        )
+
+    entity_keys = {k for k, _, _ in ENTITY_EMBEDDING_SPECS}
+    new_sd: dict[str, torch.Tensor] = {}
+    entity_summary: dict[str, dict[str, int]] = {}
+
+    for param_key, map_method, entity_name in ENTITY_EMBEDDING_SPECS:
+        old_w = old_sd[param_key]
+        new_w = target_sd[param_key]
+        old_map: dict[int, int] = getattr(old_catalog, map_method)()
+        new_map: dict[int, int] = getattr(new_catalog, map_method)()
+        if old_w.ndim != 2 or new_w.ndim != 2 or old_w.shape[1] != new_w.shape[1]:
+            raise ValueError(f"Warm-start embedding dim mismatch on {param_key}: {tuple(old_w.shape)} vs {tuple(new_w.shape)}")
+        if old_w.shape[0] != len(old_map) + 1 or new_w.shape[0] != len(new_map) + 1:
+            raise ValueError(
+                f"Warm-start vocab size mismatch on {param_key}: "
+                f"old_w={old_w.shape[0]} (catalog={len(old_map)+1}), new_w={new_w.shape[0]} (catalog={len(new_map)+1})"
+            )
+        remapped = torch.zeros_like(new_w)
+        remapped[0].copy_(old_w[0].to(dtype=new_w.dtype, device=new_w.device))
+        copied = reindexed = new_zeroed = 0
+        for entity_id, new_idx in new_map.items():
+            old_idx = old_map.get(entity_id)
+            if old_idx is not None:
+                remapped[new_idx].copy_(old_w[old_idx].to(dtype=new_w.dtype, device=new_w.device))
+                copied += 1
+                if old_idx != new_idx:
+                    reindexed += 1
+            else:
+                new_zeroed += 1
+        new_sd[param_key] = remapped
+        entity_summary[entity_name] = {
+            "copied": copied,
+            "reindexed": reindexed,
+            "new_zeroed": new_zeroed,
+            "dropped": len(set(old_map) - set(new_map)),
+        }
+
+    non_emb_loaded = 0
+    for key, target_tensor in target_sd.items():
+        if key in entity_keys:
+            continue
+        if key == "log_temperature":
+            new_sd[key] = torch.zeros_like(target_tensor)
+            continue
+        src = old_sd[key]
+        if tuple(src.shape) != tuple(target_tensor.shape):
+            raise ValueError(
+                f"Warm-start tensor shape mismatch on '{key}': checkpoint={tuple(src.shape)} vs model={tuple(target_tensor.shape)}"
+            )
+        new_sd[key] = src.to(dtype=target_tensor.dtype, device=target_tensor.device).clone()
+        non_emb_loaded += 1
+
+    model.load_state_dict(new_sd, strict=True)
+    return {
+        "checkpoint": str(checkpoint_path),
+        "checkpoint_sha256": sha256_file(checkpoint_path),
+        "old_catalog_sha256": old_cat_sha,
+        "new_catalog_sha256": new_cat_sha,
+        "entities": entity_summary,
+        "non_embedding_tensors_loaded": non_emb_loaded,
+        "log_temperature_reset": True,
+    }
+
+
 def make_lr_lambda(total_steps: int, warmup_ratio: float, min_lr_ratio: float):
     warmup_steps = max(1, int(total_steps * warmup_ratio))
     def fn(step: int) -> float:
@@ -707,6 +832,17 @@ def make_lr_lambda(total_steps: int, warmup_ratio: float, min_lr_ratio: float):
 
 
 def run_train(args) -> None:
+    if bool(getattr(args, "init_from_checkpoint", None)) != bool(getattr(args, "init_from_catalog", None)):
+        raise ValueError("--init-from-checkpoint and --init-from-catalog must be provided together")
+
+    out_dir = Path(args.out_dir)
+    last_ckpt = out_dir / "last.pt"
+    if args.auto_resume and last_ckpt.is_file() and getattr(args, "init_from_checkpoint", None) is not None:
+        raise ValueError(
+            f"Cannot combine --init-from-checkpoint with --auto-resume when existing checkpoint {last_ckpt} is present; "
+            "omit --init-from-checkpoint to resume from last.pt."
+        )
+
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     random.seed(args.seed)
@@ -805,21 +941,39 @@ def run_train(args) -> None:
     print(f"[model] preset={args.preset} params={n_params:,} (~{n_params*4/1e6:.1f} MB FP32) "
           f"d_model={config.d_model} d_team={config.effective_team_dim()} v3={config.is_v3()} amp={amp_dtype}")
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=config.lr, weight_decay=config.weight_decay)
-    total_steps = config.epochs * len(train_loader)
-    scheduler = torch.optim.lr_scheduler.LambdaLR(
-        optimizer, make_lr_lambda(total_steps, config.warmup_ratio, config.min_lr_ratio)
-    )
-    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
-
-    out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    last_ckpt = out_dir / "last.pt"
     best_ckpt = out_dir / "best.pt"
     start_epoch = 0
     best_score = float("inf")
     best_epoch = -1
     history: list[dict[str, Any]] = []
+    warm_start_info: dict[str, Any] | None = None
+
+    if getattr(args, "init_from_checkpoint", None) is not None:
+        old_catalog = FeatureCatalog.load(args.init_from_catalog)
+        warm_start_info = warm_start_model_from_checkpoint(model, args.init_from_checkpoint, old_catalog, catalog)
+        u_info = warm_start_info["entities"]["unit"]
+        print(f"[warm-start] Loaded {args.init_from_checkpoint} -> units(copied={u_info['copied']}, "
+              f"reindexed={u_info['reindexed']}, new_zeroed={u_info['new_zeroed']}), "
+              f"non_emb_tensors={warm_start_info['non_embedding_tensors_loaded']} (fresh optimizer & LR scheduler)")
+
+    epistemic_head_mode = "disabled"
+    if config.use_v3_heads:
+        if config.distill_epistemic_weight > 0.0:
+            epistemic_head_mode = "distilled"
+        else:
+            epistemic_head_mode = "frozen_warm_start" if warm_start_info is not None else "frozen_untrained"
+            for p in model.tower_b.epistemic_log_std.parameters():
+                p.requires_grad = False
+            print(f"[epistemic] distill_epistemic_weight=0.0 -> froze tower_b.epistemic_log_std ({epistemic_head_mode})")
+
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(trainable_params, lr=config.lr, weight_decay=config.weight_decay)
+    total_steps = config.epochs * len(train_loader)
+    scheduler = torch.optim.lr_scheduler.LambdaLR(
+        optimizer, make_lr_lambda(total_steps, config.warmup_ratio, config.min_lr_ratio)
+    )
+    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
 
     if args.auto_resume and last_ckpt.is_file():
         st = torch.load(last_ckpt, map_location=device, weights_only=False)
@@ -833,6 +987,7 @@ def run_train(args) -> None:
         best_score = float(st["best_score"])
         best_epoch = int(st["best_epoch"])
         history = list(st.get("history", ()))
+        warm_start_info = st.get("warm_start")
         print(f"[resume] Verified provenance & resumed at epoch {start_epoch}, best_score={best_score:.2f} (ep {best_epoch})")
 
     for epoch in range(start_epoch, config.epochs):
@@ -896,6 +1051,7 @@ def run_train(args) -> None:
                 "seed": args.seed,
                 "epoch": epoch,
                 "val_metrics": val_metrics,
+                **({"warm_start": warm_start_info} if warm_start_info is not None else {}),
             }, best_ckpt)
 
         _atomic_torch_save({
@@ -907,6 +1063,7 @@ def run_train(args) -> None:
             "best_score": best_score,
             "best_epoch": best_epoch,
             "history": history,
+            **({"warm_start": warm_start_info} if warm_start_info is not None else {}),
         }, last_ckpt)
         star = " *BEST*" if improved else ""
         print(f"[ep {epoch:02d}] {ep_sec:5.1f}s | tr={rec_ep['train_loss']:.4f} | "
@@ -947,11 +1104,13 @@ def run_train(args) -> None:
         "seed": args.seed,
         "best_epoch": best_epoch,
         "best_score": best_score,
+        "epistemic_head_mode": epistemic_head_mode,
         "temperature_fit": temp_fit,
         "bucket_calibration": bucket_cal,
         "val_select_metrics": best_state["val_metrics"],
         "val_calib_metrics": calib_metrics,
         "history": history,
+        **({"warm_start": warm_start_info} if warm_start_info is not None else {}),
     })
     print(f"[done] Saved calibrated best checkpoint -> {best_ckpt} (T={temp_fit['temperature']:.4f})")
 
@@ -1024,6 +1183,302 @@ def run_make_teacher_targets(args) -> None:
     print(f"[teacher-targets] Wrote {written:,} verified soft targets from {len(models)} teachers -> {out_path}")
 
 
+def _safe_pearson(x: np.ndarray, y: np.ndarray) -> float | None:
+    if len(x) < 2 or float(np.ptp(x)) == 0.0 or float(np.ptp(y)) == 0.0:
+        return None
+    val = float(np.corrcoef(x, y)[0, 1])
+    return val if math.isfinite(val) else None
+
+
+def _midranks(values: np.ndarray) -> np.ndarray:
+    _, inverse, counts = np.unique(values, return_inverse=True, return_counts=True)
+    return (counts.cumsum() - (counts - 1) / 2.0)[inverse]
+
+
+def _safe_spearman(x: np.ndarray, y: np.ndarray) -> float | None:
+    if len(x) < 2:
+        return None
+    return _safe_pearson(_midranks(x), _midranks(y))
+
+
+def _nll_from_probs(probs: torch.Tensor, targets: torch.Tensor) -> float:
+    p = probs.double().clamp_min(1e-12)
+    t = targets.double()
+    return float((-(t * p.log()).sum(-1)).mean().item())
+
+
+def _benchmark_onnx_cpu_latency(onnx_dir: Path, *, warmup: int = 10, runs: int = 50) -> dict[str, Any]:
+    import onnxruntime as ort
+
+    size_bytes = sum((onnx_dir / name).stat().st_size for name in ("tower_a.onnx", "tower_b.onnx"))
+    golden = json.loads((onnx_dir / "golden_io.json").read_text(encoding="utf-8"))
+    case = golden["cases"][0]
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = 1
+    opts.inter_op_num_threads = 1
+    sess_a = ort.InferenceSession(str(onnx_dir / "tower_a.onnx"), sess_options=opts, providers=["CPUExecutionProvider"])
+    sess_b = ort.InferenceSession(str(onnx_dir / "tower_b.onnx"), sess_options=opts, providers=["CPUExecutionProvider"])
+    dtypes = {"tensor(float)": np.float32, "tensor(int64)": np.int64, "tensor(bool)": np.bool_}
+
+    feed_a = {
+        node.name: np.asarray(case["tower_a"]["inputs"][node.name], dtype=dtypes[node.type])
+        for node in sess_a.get_inputs()
+    }
+    a_out_names = [node.name for node in sess_a.get_outputs()]
+    a_vals = dict(zip(a_out_names, sess_a.run(a_out_names, feed_a), strict=True))
+
+    feed_b64 = {}
+    for node in sess_b.get_inputs():
+        arr = a_vals[node.name] if node.name in a_vals else np.asarray(case["tower_b"]["inputs"][node.name], dtype=dtypes[node.type])
+        feed_b64[node.name] = np.repeat(arr, 64, axis=0)
+    b_out_names = [node.name for node in sess_b.get_outputs()]
+
+    for _ in range(warmup):
+        sess_a.run(a_out_names, feed_a)
+        sess_b.run(b_out_names, feed_b64)
+
+    a_ms, b_ms = [], []
+    for _ in range(runs):
+        t0 = time.perf_counter_ns()
+        sess_a.run(a_out_names, feed_a)
+        a_ms.append((time.perf_counter_ns() - t0) / 1e6)
+        t1 = time.perf_counter_ns()
+        sess_b.run(b_out_names, feed_b64)
+        b_ms.append((time.perf_counter_ns() - t1) / 1e6)
+
+    a_p95 = float(np.percentile(a_ms, 95))
+    b_p95 = float(np.percentile(b_ms, 95))
+    return {
+        "size_bytes": int(size_bytes),
+        "under_10m_bytes": bool(size_bytes < 10_000_000),
+        "tower_a_p50_ms": float(np.percentile(a_ms, 50)),
+        "tower_a_p95_ms": a_p95,
+        "tower_b64_p50_ms": float(np.percentile(b_ms, 50)),
+        "tower_b64_p95_ms": b_p95,
+        "est_512_p95_ms": float(a_p95 + 8.0 * b_p95),
+    }
+
+
+@torch.no_grad()
+def _collect_sealed_predictions(
+    model: TwoTowerBattleCritic,
+    loader: DataLoader,
+    device: torch.device,
+    amp_dtype: torch.dtype | None,
+    bucket_cal: dict[str, Any] | None,
+) -> dict[str, Any]:
+    t_val = float(model.log_temperature.clamp(-4.0, 4.0).exp().item())
+    logits_list, targets_list, dmg_list, time_list, epi_list = [], [], [], [], []
+    meta_rows: list[dict[str, Any]] = []
+    for raw in loader:
+        b = batch_to_device(raw, device)
+        with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
+            out = model(b)
+        logits = out["outcome_logits"].float().cpu()
+        logits_list.append(logits)
+        targets_list.append(b["outcome_probs_target"].float().cpu())
+        dmg_list.append(out["damage_mean"].float().reshape(-1).cpu())
+        time_list.append(out["win_rem_time"].float().reshape(-1).cpu())
+        if "p_win_epistemic_std" in out:
+            epi_list.append(out["p_win_epistemic_std"].float().reshape(-1).cpu())
+        n = logits.shape[0]
+        for i in range(n):
+            meta_rows.append({
+                "canonical_wave_sig": raw["canonical_wave_sig"][i],
+                "team_sig": raw["team_sig"][i],
+                "bucket": raw["bucket"][i],
+                "gold_known": bool(raw["gold_known"][i]),
+                "has_gold_scaling_relic": bool(raw["has_gold_scaling_relic"][i]),
+                "context_id": raw["context_id"][i],
+                "target_damage_ratio": float(raw["mean_damage_ratio"][i]),
+                "target_win_rem_time": float(raw["mean_win_rem_time"][i]),
+                "has_win_target": bool(raw["has_win_target"][i]),
+            })
+
+    logits_all = torch.cat(logits_list, dim=0)
+    targets_all = torch.cat(targets_list, dim=0)
+    dmg_all = torch.cat(dmg_list, dim=0)
+    time_all = torch.cat(time_list, dim=0)
+    epi_all = torch.cat(epi_list, dim=0) if epi_list else None
+    buckets = [m["bucket"] for m in meta_rows]
+
+    probs_raw = F.softmax(logits_all, dim=-1)
+    probs_temp = F.softmax(logits_all / t_val, dim=-1)
+    probs_bcal = apply_bucket_calibration(probs_temp, buckets, bucket_cal) if bucket_cal is not None else probs_temp
+
+    def build_eval(probs: torch.Tensor) -> dict[str, Any]:
+        eval_rows = []
+        p_list = probs.tolist()
+        t_list = targets_all.tolist()
+        d_list = dmg_all.tolist()
+        tm_list = time_all.tolist()
+        for i, m in enumerate(meta_rows):
+            eval_rows.append({
+                **m,
+                "pred_probs": p_list[i],
+                "target_probs": t_list[i],
+                "pred_damage_mean": d_list[i],
+                "pred_win_rem_time": tm_list[i],
+            })
+        return evaluate_predictions(eval_rows)
+
+    return {
+        "nll_raw": _nll_from_probs(probs_raw, targets_all),
+        "nll_temp": _nll_from_probs(probs_temp, targets_all),
+        "nll_bcal": _nll_from_probs(probs_bcal, targets_all),
+        "probs_raw": probs_raw,
+        "probs_temp": probs_temp,
+        "probs_bcal": probs_bcal,
+        "targets": targets_all,
+        "buckets": buckets,
+        "epi": epi_all,
+        "eval_raw": build_eval(probs_raw),
+        "eval_temp": build_eval(probs_temp),
+        "eval_bcal": build_eval(probs_bcal),
+    }
+
+
+@torch.no_grad()
+def run_eval(args) -> dict[str, Any]:
+    catalog = FeatureCatalog.load(args.catalog)
+    catalog_sha = catalog.catalog_sha256 or catalog.compute_sha256()
+    records, data_fp = load_round3_records(args.samples)
+    splits, split_digest = split_by_parent_state(records, seed=args.split_seed)
+    sealed_recs = splits["sealed"]
+    if not sealed_recs:
+        raise ValueError("Evaluation requires a nonempty sealed split (e.g. s4_eval and/or relabel_3an sealed rows)")
+
+    ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
+    if ckpt.get("catalog_sha256") and ckpt["catalog_sha256"] != catalog_sha:
+        raise ValueError(
+            f"Checkpoint catalog_sha256 ({ckpt['catalog_sha256']}) differs from --catalog ({catalog_sha})"
+        )
+    if not args.allow_split_mismatch and ckpt.get("split_digest") and ckpt["split_digest"] != split_digest:
+        raise ValueError(
+            f"Checkpoint split_digest ({ckpt['split_digest']}) differs from current samples ({split_digest}); "
+            "pass --allow-split-mismatch to evaluate cross-split/cross-regime checkpoints."
+        )
+
+    config = CriticConfig.from_dict(ckpt["config"], catalog)
+    device = torch.device(args.device)
+    amp_dtype: torch.dtype | None = None
+    if device.type == "cuda":
+        if args.amp_dtype == "bf16" and torch.cuda.is_bf16_supported():
+            amp_dtype = torch.bfloat16
+        elif args.amp_dtype in ("fp16", "bf16"):
+            amp_dtype = torch.float16
+
+    model = TwoTowerBattleCritic(config).to(device)
+    model.load_state_dict(ckpt["model"], strict=True)
+    model.eval()
+    bucket_cal = ckpt.get("bucket_calibration")
+    temperature = float(model.log_temperature.clamp(-4.0, 4.0).exp().item())
+
+    bs = args.batch_size or config.batch_size
+    nw = args.num_workers
+    sealed_loader = DataLoader(
+        Round3Dataset(catalog, sealed_recs, config, training=False),
+        batch_size=bs, shuffle=False, collate_fn=collate_battle_batch, num_workers=nw,
+    )
+    sealed_utility = evaluate_utility_metrics(model, sealed_loader, device, amp_dtype)
+    full_pred = _collect_sealed_predictions(model, sealed_loader, device, amp_dtype, bucket_cal)
+
+    # Identify S4 sealed rows (prefer explicit r4_set_s4_eval / non-unknown_normal rows so both S4 and R4 SET work cleanly)
+    s4_explicit = [r for r in sealed_recs if r["sample"].round_id == "r4_set_s4_eval"]
+    s4_recs = s4_explicit if s4_explicit else [r for r in sealed_recs if r["sample"].bucket != "unknown_normal"]
+    if s4_recs:
+        s4_loader = DataLoader(
+            Round3Dataset(catalog, s4_recs, config, training=False),
+            batch_size=bs, shuffle=False, collate_fn=collate_battle_batch, num_workers=nw,
+        )
+        s4_pred = _collect_sealed_predictions(model, s4_loader, device, amp_dtype, bucket_cal)
+        masked_s4_recs = [{**r, "sample": replace(r["sample"], alpha_rupee=None)} for r in s4_recs]
+        s4_masked_loader = DataLoader(
+            Round3Dataset(catalog, masked_s4_recs, config, training=False),
+            batch_size=bs, shuffle=False, collate_fn=collate_battle_batch, num_workers=nw,
+        )
+        s4_masked = _collect_sealed_predictions(model, s4_masked_loader, device, amp_dtype, bucket_cal)
+    else:
+        s4_pred = full_pred
+        s4_masked = None
+
+    epistemic_summary: dict[str, Any] | None = None
+    if full_pred["epi"] is not None:
+        epi_np = full_pred["epi"].numpy().astype(np.float64)
+        abs_err = np.abs(full_pred["probs_bcal"][:, 0].numpy().astype(np.float64)
+                         - full_pred["targets"][:, 0].numpy().astype(np.float64))
+        by_b: dict[str, dict[str, Any]] = {}
+        buckets_arr = full_pred["buckets"]
+        for bname in sorted(set(buckets_arr)):
+            idxs = [i for i, b in enumerate(buckets_arr) if b == bname]
+            eb = epi_np[idxs]
+            ab = abs_err[idxs]
+            by_b[bname] = {
+                "mean": float(np.mean(eb)),
+                "p90": float(np.percentile(eb, 90)),
+                "corr_abs_err": _safe_pearson(eb, ab),
+            }
+        epistemic_summary = {
+            "min": float(np.min(epi_np)),
+            "p10": float(np.percentile(epi_np, 10)),
+            "p50": float(np.percentile(epi_np, 50)),
+            "mean": float(np.mean(epi_np)),
+            "p90": float(np.percentile(epi_np, 90)),
+            "p99": float(np.percentile(epi_np, 99)),
+            "max": float(np.max(epi_np)),
+            "frac_gt_002": float(np.mean(epi_np > 0.02)),
+            "pearson_with_abs_err": _safe_pearson(epi_np, abs_err),
+            "spearman_with_abs_err": _safe_spearman(epi_np, abs_err),
+            "by_bucket": by_b,
+        }
+
+    report: dict[str, Any] = {
+        "checkpoint": str(args.checkpoint),
+        "checkpoint_sha256": sha256_file(args.checkpoint),
+        "catalog_sha256": catalog_sha,
+        "db_version": catalog.db_version,
+        "data_fingerprint": data_fp,
+        "split_digest": split_digest,
+        "sealed_total": len(sealed_recs),
+        "s4_sealed_count": len(s4_recs),
+        "by_round": dict(Counter(r["sample"].round_id for r in sealed_recs)),
+        "by_bucket": dict(Counter(r["sample"].bucket for r in sealed_recs)),
+        "temperature": temperature,
+        "nll_raw": full_pred["nll_raw"],
+        "nll_temp": full_pred["nll_temp"],
+        "nll_bcal": full_pred["nll_bcal"],
+        "sealed_utility": sealed_utility,
+        "s4_nll_raw": s4_pred["nll_raw"],
+        "s4_nll_temp": s4_pred["nll_temp"],
+        "s4_nll_bcal": s4_pred["nll_bcal"],
+        "s4_eval_raw": s4_pred["eval_raw"],
+        "s4_eval_temp": s4_pred["eval_temp"],
+        "s4_eval_bcal": s4_pred["eval_bcal"],
+    }
+    if s4_masked is not None:
+        report.update({
+            "s4_gold_masked_nll_raw": s4_masked["nll_raw"],
+            "s4_gold_masked_nll_temp": s4_masked["nll_temp"],
+            "s4_gold_masked_nll_bcal": s4_masked["nll_bcal"],
+            "s4_gold_masked_raw_global": s4_masked["eval_raw"]["global"],
+            "s4_gold_masked_temp_global": s4_masked["eval_temp"]["global"],
+            "s4_gold_masked_bcal_global": s4_masked["eval_bcal"]["global"],
+        })
+    if epistemic_summary is not None:
+        report["epistemic_std"] = epistemic_summary
+    if args.onnx_dir is not None:
+        report["onnx_latency"] = _benchmark_onnx_cpu_latency(Path(args.onnx_dir))
+
+    write_json_atomic(Path(args.out), report)
+    g_bcal = report["s4_eval_bcal"]["global"]
+    print(
+        f"[eval] sealed={len(sealed_recs):,} (s4={len(s4_recs):,}) | "
+        f"nll raw/temp/bcal={report['nll_raw']:.5f}/{report['nll_temp']:.5f}/{report['nll_bcal']:.5f} | "
+        f"s4_bcal auroc={g_bcal['auroc']} brier={g_bcal['brier_win']} ece={g_bcal['ece_15']} -> {args.out}"
+    )
+    return report
+
+
 def run_export(args) -> None:
     from labyrinth_nn.export.export_onnx import export_onnx
 
@@ -1031,6 +1486,13 @@ def run_export(args) -> None:
     out_dir = Path(args.out_dir)
     ckpt_state = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     manifest = export_onnx(args.checkpoint, catalog, out_dir)
+    total_bytes = sum((out_dir / n).stat().st_size for n in ("tower_a.onnx", "tower_b.onnx"))
+    max_bytes = int(getattr(args, "max_onnx_bytes", 0) or 0)
+    if max_bytes > 0 and total_bytes >= max_bytes:
+        raise ValueError(f"Exported ONNX towers ({total_bytes:,} B) exceed gate (< {max_bytes:,} B)")
+    if float(manifest["validation"]["max_abs_diff"]) >= 1e-4:
+        raise ValueError(f"ONNX max_abs_diff ({manifest['validation']['max_abs_diff']}) >= 1e-4")
+
     shutil.copy2(args.catalog, out_dir / "feature_pack.json")
     eval_summary = {
         "format": manifest["format"],
@@ -1046,10 +1508,26 @@ def run_export(args) -> None:
         "val_select_metrics": ckpt_state.get("val_metrics"),
         "val_calib_metrics": ckpt_state.get("val_calib_metrics"),
         "onnx_validation": manifest["validation"],
+        "onnx_total_bytes": total_bytes,
     }
+    if ckpt_state.get("warm_start") is not None:
+        eval_summary["warm_start"] = ckpt_state["warm_start"]
+    if getattr(args, "eval_report", None) is not None:
+        eval_summary["sealed_eval_report"] = json.loads(Path(args.eval_report).read_text(encoding="utf-8"))
     write_json_atomic(out_dir / "eval_summary.json", eval_summary)
-    total_mb = sum((out_dir / n).stat().st_size for n in ("tower_a.onnx", "tower_b.onnx")) / (1024 * 1024)
-    print(f"[export] format={manifest['format']} total={total_mb:.2f} MiB max_abs_diff={manifest['validation']['max_abs_diff']:.3e} -> {out_dir}")
+
+    bundle_files = ("tower_a.onnx", "tower_b.onnx", "manifest.json", "golden_io.json",
+                    "feature_pack.json", "eval_summary.json")
+    sums_lines = [f"{sha256_file(out_dir / name)}  {name}" for name in bundle_files]
+    sums_path = out_dir / "SHA256SUMS.txt"
+    tmp_sums = sums_path.with_suffix(f".txt.tmp.{os.getpid()}")
+    tmp_sums.write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
+    os.replace(tmp_sums, sums_path)
+
+    total_mb = total_bytes / (1024 * 1024)
+    print(f"[export] format={manifest['format']} total={total_bytes:,} B ({total_mb:.2f} MiB) "
+          f"max_abs_diff={manifest['validation']['max_abs_diff']:.3e} "
+          f"SHA256SUMS={sha256_file(sums_path)[:12]} -> {out_dir}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1080,6 +1558,10 @@ def main(argv: list[str] | None = None) -> int:
     p_tr.add_argument("--num-workers", type=int, default=4)
     p_tr.add_argument("--max-steps", type=int, default=0)
     p_tr.add_argument("--auto-resume", action="store_true")
+    p_tr.add_argument("--init-from-checkpoint", type=Path, default=None,
+                      help="Warm-start model weights from an earlier checkpoint using ID-based embedding remapping")
+    p_tr.add_argument("--init-from-catalog", type=Path, default=None,
+                      help="Feature pack JSON matching --init-from-checkpoint (required with --init-from-checkpoint)")
 
     p_tt = sub.add_parser("make-teacher-targets")
     p_tt.add_argument("--catalog", type=Path, required=True)
@@ -1091,16 +1573,36 @@ def main(argv: list[str] | None = None) -> int:
     p_tt.add_argument("--num-workers", type=int, default=4)
     p_tt.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
 
+    p_ev = sub.add_parser("eval")
+    p_ev.add_argument("--catalog", type=Path, required=True)
+    p_ev.add_argument("--checkpoint", type=Path, required=True)
+    p_ev.add_argument("--samples", type=Path, nargs="+", required=True)
+    p_ev.add_argument("--out", type=Path, required=True)
+    p_ev.add_argument("--onnx-dir", type=Path, default=None,
+                      help="Optional exported ONNX v3 directory for single-thread CPU latency & size checks")
+    p_ev.add_argument("--split-seed", type=int, default=42)
+    p_ev.add_argument("--batch-size", type=int, default=512)
+    p_ev.add_argument("--num-workers", type=int, default=2)
+    p_ev.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
+    p_ev.add_argument("--amp-dtype", choices=("bf16", "fp16", "none"), default="bf16")
+    p_ev.add_argument("--allow-split-mismatch", action="store_true")
+
     p_ex = sub.add_parser("export")
     p_ex.add_argument("--catalog", type=Path, required=True)
     p_ex.add_argument("--checkpoint", type=Path, required=True)
     p_ex.add_argument("--out-dir", type=Path, required=True)
+    p_ex.add_argument("--max-onnx-bytes", type=int, default=0,
+                      help="Optional hard upper bound on tower_a.onnx + tower_b.onnx bytes (e.g. 10000000)")
+    p_ex.add_argument("--eval-report", type=Path, default=None,
+                      help="Optional sealed eval JSON report to embed in eval_summary.json")
 
     args = ap.parse_args(argv)
     if args.mode == "train":
         run_train(args)
     elif args.mode == "make-teacher-targets":
         run_make_teacher_targets(args)
+    elif args.mode == "eval":
+        run_eval(args)
     elif args.mode == "export":
         run_export(args)
     return 0

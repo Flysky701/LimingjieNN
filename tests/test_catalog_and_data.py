@@ -284,6 +284,33 @@ class CatalogTests(FixtureCase):
         self.assertEqual([key for key, value in unit.mech_flags.items() if value], ["dot_slip", "dispel"])
         self.assertEqual(unit.static_feats[6], 1.0)
 
+    def test_tp_drain_requires_structural_action_type_16_detail_2(self):
+        path = self.root / "tp-drain-structural.sqlite"
+        create_fixture(path)
+        with closing(sqlite3.connect(path)) as db, db:
+            db.executescript("""
+                INSERT INTO unit_skill_data VALUES
+                    (4,50,0,0,0),(5,51,0,0,0),(6,52,0,0,0),(7,53,0,0,0),(8,54,0,0,0);
+                INSERT INTO skill_data (skill_id, action_1) VALUES
+                    (50,201),(51,202),(52,203),(53,204),(54,205);
+                INSERT INTO skill_action VALUES
+                    (201,10,81,'使敌方单体的技能值上升量降低{0}',0,0),
+                    (202,38,81,'使领域内敌人的技能值上升量降低{0}',0,0),
+                    (203,99,0,'削减目标TP',0,0),
+                    (204,16,1,'降低敌人技能值',0,0),
+                    (205,16,2,'',0,0);
+            """)
+        units = build_catalog(path).units
+        # Description keywords alone (e.g. TP rise debuff detail=81) must not trigger tp_drain.
+        for uid in (4, 5, 6):
+            self.assertFalse(units[uid].mech_flags["tp_drain"], f"unit {uid} falsely flagged tp_drain")
+        # action_type=16 with detail!=2 is tp_charge, not tp_drain.
+        self.assertFalse(units[7].mech_flags["tp_drain"])
+        self.assertTrue(units[7].mech_flags["tp_charge"])
+        # Only structural (action_type=16, action_detail_1=2) sets tp_drain.
+        self.assertTrue(units[8].mech_flags["tp_drain"])
+        self.assertFalse(units[8].mech_flags["tp_charge"])
+
     def test_quest_identity_ex_index_and_environment_stats(self):
         c = self.catalog
         self.assertEqual(c.environment_enemy_ids, [ENVIRONMENT])

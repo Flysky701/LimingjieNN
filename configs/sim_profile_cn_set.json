@@ -1,0 +1,64 @@
+{
+  "schema_version": 1,
+  "difficulty": 5,
+  "to_max_unit_attr": true,
+  "is_auto_mode": false,
+  "is_set_mode": true,
+  "is_seman_mode": false,
+  "use_fixed_random_seed": false,
+  "random_seed": 666,
+  "use_all_enhance_nodes": true,
+  "fill_max_account_training_from_db": true,
+  "talent_skill_levels_override": {},
+  "talent_skill_node_levels_override": {},
+  "role_mastery_override": {},
+  "adaptive_repeat": {
+    "initial_runs": 2,
+    "borderline_runs": 6,
+    "borderline_min_win_rate": 0.15,
+    "borderline_max_win_rate": 0.85,
+    "close_loss_damage_threshold": 0.75,
+    "close_win_rem_time_threshold": 0.15,
+    "random_repeat_prob": 0.15,
+    "high_rng_keywords": ["反物质兽", "狙击·遗物", "黄蜂女王", "美空"]
+  },
+  "exclude_environment_enemy_ids": [770900101, 770900201, 770900301, 770900401, 770900501],
+  "server_build": {
+    "repo": "https://github.com/cc004/PCRCalculator",
+    "branch": "master",
+    "commit": "b47c750114a9822f26e666ea7e3198a0754f1161",
+    "short_sha": "b47c750",
+    "artifact": "artifacts/local_sim_cache/PCRCalculator-master-b47c750-server-linux.zip",
+    "sha256": "dca495d53f452ab1277b5d752598caec43497458317d62e6d28f8c7092723ae0",
+    "requires_apt": ["libsqlite3-0", "libsqlite3-dev", "libicu-dev"]
+  },
+  "offline_cache": {
+    "artifact": "artifacts/local_sim_cache/persistent_offline_202612111840.tar",
+    "sha256": "9d55c35addfe2d8fe57c62972bca41b8f186152ab44d2f76f0bb4c2b0c9be325",
+    "db_version": "202612111840",
+    "db_sha256": "35f25626a449884582db9ed40712e6b3f965c858d30d44643ce831c3cdc34bc0",
+    "warmed_units": 310,
+    "warmed_waves": 284,
+    "unlocked_units_verified": [136001, 136201, 136301, 136401, 137401]
+  },
+  "pcr_version_data": {
+    "CharacterVersionJP": 10067700,
+    "BossVersionJP": 10067700,
+    "BossVersionCN": 202612111840,
+    "useQA": false,
+    "useJP": false,
+    "newAB": false,
+    "useLatestProd": false
+  },
+  "discover_latest_version_data": {
+    "CharacterVersionJP": 10067700,
+    "BossVersionJP": 10067700,
+    "BossVersionCN": 0,
+    "useQA": false,
+    "useJP": false,
+    "newAB": false,
+    "useLatestProd": true
+  },
+  "timeout_sec": 120.0,
+  "max_retries": 2
+}

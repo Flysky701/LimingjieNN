@@ -24,7 +24,7 @@
 
 ---
 
-## 2. 已完成基线（Round 0 至 Round 3）
+## 2. 已完成基线（Round 0 至 Round 4）
 
 - [x] **Round 0 Pilot（Phase 0–4）**：25,000 唯一采样（68 分片 / 44,155 子局，13.02 sims/s），16/16 模拟器对账与四档消融验证通过。
 - [x] **Round 1（S0–S5 & ONNX 发布）**：
@@ -41,6 +41,11 @@
   - 采用角色 / 敌人 / 遗物 **49 / 14 / 24** 维特征，按父状态隔离封存数据。发布 `r3_v3_a128_b128_dist4_s45` 蒸馏学生，双塔宽度 128 / 128、seed 45、最佳 epoch 12。训练与导出入口见 [scripts/train_round3_colab.py](scripts/train_round3_colab.py)。
   - 256 个真实模拟场景的综合确认胜率 **79.20%**、Regret **0.04781**，高难 Suite 2 胜率 **66.96%**。S4 封存测试集 **22,419 条**，分桶校准后 AUROC **0.98954**、胜率 Brier **0.03668**。
   - 双塔合计 **9,957,161 字节**，黄金用例串联 `max_abs_diff = 7.62939453125e-06`。封存 CPU 延迟中 Tower A p95 **1.07 ms**、Tower B 64 队 p95 **6.61 ms**、512 候选估算 p95 **53.96 ms**。交付包见 [models/r3_v3_a128_b128_dist4_s45/](models/r3_v3_a128_b128_dist4_s45/README.md)。
+- [x] **Round 4（国服 `202612111840` 纯 SET 更新与 ONNX v3 发布，0 CC 云端消耗）**
+  - 升级本地 WSL2 模拟器至 `PCRCalculator` `master b47c750`（`CharacterVersionJP=10067700`，310/310 角色全解锁），采用纯 SET 模式（`IsAutoMode=false, IsSetMode=true, IsSemanMode=false`）完成 5 阶段采集（**488,927 行 / 1,963,557 子局**：`relabel_3a`、`relabel_3an`、`explore_set`、`new_units`、`s4_eval`）。
+  - 从 R3 `best.pt` 按实体 ID 精确重映射热启（14 名顺移角色对齐、新增 `136301/136401` 零初始化、冻结 `epistemic_log_std`），本地 RTX 5070 `bf16` 训练 12 epoch（最佳 ep 10，全局 `T = 1.6102`），发布 `r4_cn_set_v3_a128_b128_s45`。
+  - 256 场景纯 SET A/B 基准（21 确认种子）：综合确认胜率 **91.44%** vs 旧 AUTO R3 **90.94%**（Suite 1 **99.22%** / 0.0000 Regret），局面估值 MAE **0.0345** vs `0.1336`；纯 SET S4 封存测试集（22,419 条）全局温度 AUROC **0.98654** / ECE **0.01524** / 胜率 Brier **0.03655**，`p_win_epistemic_std` Spearman **0.9371**。
+  - 双塔合计 **9,958,185 字节（< 10,000,000 B）**，Windows/Linux CPU ORT 1.32.0 黄金串联 `max_abs_diff = 8.583e-06 / 9.060e-06 < 1e-4`，单线程 CPU 延迟 Tower A p95 **1.67 ms**、Tower B 64 队 p95 **8.06 ms**、512 候选估算 p95 **66.16 ms**。交付包见 [models/r4_cn_set_v3_a128_b128_s45/](models/r4_cn_set_v3_a128_b128_s45/README.md)。
 - [ ] **Phase 5 · Path B 离线真实地图回放基准**：待客户端提供脱敏 `replays.jsonl` 后在 `env/run_env.py` 执行对照。
 
 ---

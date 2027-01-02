@@ -173,6 +173,30 @@ def head_value(scorer, sample):
 
 
 ARCHIVE_POLICIES = ("baseline", PART_B, "r2a_b", "teacher")
+DEFAULT_SIM_PROFILE = ROOT / "configs/sim_profile_round1_cn.json"
+
+
+def parse_checkpoint_catalogs(spec, known_labels):
+    """Parse comma-separated label=catalog.json overrides for multi-catalog checkpoint benchmarks."""
+    out = {}
+    for entry in spec.split(",") if spec else ():
+        label, sep, path = (s.strip() for s in entry.partition("="))
+        if not sep or not label or not path or label in out:
+            raise ValueError(f"invalid or duplicate checkpoint catalog: {entry}")
+        if label not in known_labels:
+            raise ValueError(f"checkpoint catalog references unknown model label: {label}")
+        out[label] = Path(path)
+    return out
+
+
+def validate_archive_sim_mode(profile, *, resimulate_archived: bool, only_new_policies: bool) -> None:
+    """Prevent silently mixing archived AUTO win rates with freshly simulated SET win rates."""
+    is_non_auto = bool(profile.get("is_set_mode")) or not bool(profile.get("is_auto_mode", True)) or bool(profile.get("is_seman_mode"))
+    if is_non_auto and not (resimulate_archived or only_new_policies):
+        raise ValueError(
+            "Using --archive-ab with a non-AUTO --sim-profile (e.g. pure SET mode) requires "
+            "--only-new-policies or --resimulate-archived so archived AUTO win rates are not mixed with SET results."
+        )
 
 
 def parse_models(checkpoints, ensembles):
@@ -201,7 +225,7 @@ def parse_models(checkpoints, ensembles):
     return paths, groups
 
 
-def archived_suites(archive, catalog):
+def archived_suites(archive, catalog, *, allow_version_mismatch: bool = False):
     if tuple(archive["confirmation_seeds"]) != CONFIRM or archive["cpu_threads"] != 1:
         raise ValueError("archive requires identical 21 confirmation seeds and single-thread CPU timings")
     suites, seen, ids = {}, set(), set()
@@ -213,8 +237,14 @@ def archived_suites(archive, catalog):
         for record in rows:
             sample = BattleSample.from_dict(record["context"])
             digest = semantic_context_sha256(sample)
-            if digest in seen or sample.context_id in ids or sample.db_version != catalog.db_version:
+            if digest in seen or sample.context_id in ids:
                 raise ValueError(f"duplicate or incompatible archive context {sample.context_id}")
+            if not allow_version_mismatch and sample.db_version != catalog.db_version:
+                raise ValueError(f"duplicate or incompatible archive context {sample.context_id}")
+            if (sample.quest_id not in catalog.quests
+                    or not set(sample.owned_unit_ids).issubset(catalog.units)
+                    or not set(sample.relic_ids).issubset(catalog.relics)):
+                raise ValueError(f"archive context {sample.context_id} references entities absent from catalog")
             seen.add(digest)
             ids.add(sample.context_id)
             choices = dict(record["policies"])
@@ -229,13 +259,24 @@ def archived_suites(archive, catalog):
                     raise ValueError(f"invalid archived confirmation for {sample.context_id}/{policy}")
                 choices[policy] = {**choice, "source": "archived_21"}
             # Retain the original R2 entries so an enriched archive can still replay the legacy comparison.
-            row = {**record, "policies": choices, "state_values": {"r2a_b": record["state_value"]},
-                   "latency_ms": {**record["latency_ms"], "r2a_b": record["latency_ms"]["state_value"]}}
+            sv_r2a = record["state_value"] if "state_value" in record else record["state_values"]["r2a_b"]
+            lat_r2a = (record["latency_ms"]["state_value"] if "state_value" in record["latency_ms"]
+                       else record["latency_ms"]["r2a_b"])
+            row = {**record, "policies": choices, "state_values": {"r2a_b": sv_r2a},
+                   "latency_ms": {**record["latency_ms"], "r2a_b": lat_r2a}}
             suites[name].append((sample, row))
     return suites
 
 
-def evaluate_new_policies(sample, row, scorers, catalog, client):
+def evaluate_new_policies(sample, row, scorers, catalog, client, *, resimulate_policies=(), only_new_policies: bool = False):
+    if only_new_policies:
+        row = {
+            "context": row["context"],
+            "policies": {},
+            "state_values": {},
+            "latency_ms": {},
+            "achievable_win_rate": 0.0,
+        }
     choices = {}
     for label, scorer in scorers.items():
         start = time.perf_counter_ns()
@@ -246,12 +287,22 @@ def evaluate_new_policies(sample, row, scorers, catalog, client):
         result = search(scorer, cache)
         top = result["top1"]
         choices[label] = dict(sig=top["team_sig"], pred_p_win=top["p_win"], evaluated_candidates=result["evaluated_count"])
-    if choices:
-        teams = [tuple(map(int, c["sig"].split(","))) for c in choices.values()]
-        confirmed = simulate(client, catalog, sample, teams, CONFIRM)
+
+    teams_to_sim = [tuple(map(int, c["sig"].split(","))) for c in choices.values()]
+    resim_names = [name for name in resimulate_policies if name in row["policies"] and name not in choices]
+    for name in resim_names:
+        teams_to_sim.append(tuple(map(int, row["policies"][name]["sig"].split(","))))
+
+    if teams_to_sim:
+        confirmed = simulate(client, catalog, sample, teams_to_sim, CONFIRM)
         for choice in choices.values():
             stats = confirmed[choice["sig"]]
             choice.update(actual_21=stats["win_rate"], stats=stats, source="simulated_21")
+        for name in resim_names:
+            old_choice = dict(row["policies"][name])
+            stats = confirmed[old_choice["sig"]]
+            old_choice.update(actual_21=stats["win_rate"], stats=stats, source="resimulated_21")
+            row["policies"][name] = old_choice
         row["policies"].update(choices)
         row["achievable_win_rate"] = max(c["actual_21"] for c in row["policies"].values())
     return row
@@ -308,7 +359,8 @@ def summarize(rows, policy_names=None):
         policies[name] = {"mean_win_rate": float(win.mean()), "clear_ge70_rate": float((win >= 0.7).mean()),
                           "mean_regret": float((actual - win).mean())}
     heads = rows[0].get("state_values", ("state_value",))
-    for key in (PART_B, *heads):
+    val_keys = ([PART_B] if PART_B in rows[0]["policies"] else []) + list(heads)
+    for key in val_keys:
         pred = np.array([r["policies"][PART_B]["pred_p_win"] if key == PART_B
                          else r.get("state_values", r)[key] for r in rows])
         valuation[key] = {"mae": float(np.abs(pred - actual).mean()), "pearson": correlation(pred, actual),
@@ -354,34 +406,68 @@ def load_progress(path, identity, prepared):
     return suites
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://127.0.0.1:18080")
+    parser.add_argument("--sim-profile", type=Path, default=DEFAULT_SIM_PROFILE,
+                        help="Simulator profile JSON (e.g. configs/sim_profile_cn_set.json for pure SET mode)")
+    parser.add_argument("--catalog", type=Path, default=BUNDLE / "feature_pack.json",
+                        help="Catalog feature_pack.json for simulator and default checkpoint loading")
+    parser.add_argument("--checkpoint-catalogs", default="",
+                        help="Optional comma-separated label=feature_pack.json overrides per checkpoint")
     parser.add_argument("--role-decision", type=Path, default=ROLE_FILE)
     parser.add_argument("--r2b-checkpoints", default="", help="comma-separated label=best.pt paths")
     parser.add_argument("--ensemble-labels", default="", help="name=member1,member2;other=member3,member4")
     parser.add_argument("--archive-ab", type=Path, help="reuse archived suites, confirmations and Part B timing")
+    parser.add_argument("--resimulate-archived", action="store_true",
+                        help="re-simulate archived policy teams under --sim-profile instead of reusing archived win rates")
+    parser.add_argument("--only-new-policies", action="store_true",
+                        help="with --archive-ab, evaluate and simulate only the newly specified checkpoints/ensembles")
     parser.add_argument("--resume", action="store_true", help="save and resume partial results with --archive-ab")
     parser.add_argument("--out", type=Path, default=LOCAL / "diag/ab_benchmark_r2.json")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     progress = args.out.with_suffix(".partial.json") if args.resume else None
     if args.resume and not args.archive_ab:
         parser.error("--resume requires --archive-ab")
+    if (args.resimulate_archived or args.only_new_policies) and not args.archive_ab:
+        parser.error("--resimulate-archived and --only-new-policies require --archive-ab")
+    if args.resimulate_archived and args.only_new_policies:
+        parser.error("--resimulate-archived and --only-new-policies are mutually exclusive")
     if args.archive_ab and args.archive_ab.resolve() in {
             path.resolve() for path in (args.out, progress) if path is not None}:
         parser.error("benchmark output paths must differ from the archive")
     try:
         paths, groups = parse_models(args.r2b_checkpoints, args.ensemble_labels)
+        ckpt_catalog_paths = parse_checkpoint_catalogs(args.checkpoint_catalogs, set(paths))
     except ValueError as exc:
         parser.error(str(exc))
+    if args.only_new_policies and not (paths or groups):
+        parser.error("--only-new-policies requires at least one --r2b-checkpoints entry")
+    profile_path = args.sim_profile
+    profile = json.loads(profile_path.read_text(encoding="utf-8"))
+    if args.archive_ab:
+        try:
+            validate_archive_sim_mode(profile, resimulate_archived=args.resimulate_archived,
+                                      only_new_policies=args.only_new_policies)
+        except ValueError as exc:
+            parser.error(str(exc))
     torch.set_num_threads(1)
     torch.set_num_interop_threads(1)
-    catalog = FeatureCatalog.load(BUNDLE / "feature_pack.json")
+    catalog = FeatureCatalog.load(args.catalog)
+    loaded_catalogs: dict[Path, FeatureCatalog] = {args.catalog.resolve(): catalog}
+
+    def catalog_for(label: str) -> FeatureCatalog:
+        p = ckpt_catalog_paths.get(label, args.catalog).resolve()
+        if p not in loaded_catalogs:
+            loaded_catalogs[p] = FeatureCatalog.load(p)
+        return loaded_catalogs[p]
+
     if args.archive_ab:
         archive = json.loads(args.archive_ab.read_text(encoding="utf-8"))
-        prepared = archived_suites(archive, catalog)
-        suite1_seed, suite2_seed = archive["suite1_seed"], archive["suite2_seed"]
-        policies = list(ARCHIVE_POLICIES)
+        prepared = archived_suites(archive, catalog,
+                                   allow_version_mismatch=bool(args.resimulate_archived or args.only_new_policies))
+        suite1_seed, suite2_seed = archive.get("suite1_seed"), archive.get("suite2_seed")
+        policies = [] if args.only_new_policies else list(ARCHIVE_POLICIES)
     else:
         baseline = SingleThreadOnnx(BUNDLE, catalog)
         a, b = [TorchScorer(LOCAL / "runs_r2" / name / "best.pt", catalog) for name in VERSIONS]
@@ -394,14 +480,15 @@ def main():
         suite1_seed, suite2_seed = diag["seed"], HARD_SEED
         policies = [*POLICIES, PART_B]
 
-    scorers = {label: TorchScorer(path, catalog) for label, path in paths.items() if label not in policies}
+    scorers = {label: TorchScorer(path, catalog_for(label)) for label, path in paths.items() if label not in policies}
     for label, members in groups.items():
-        scorers[label] = TorchScorer([paths[m] for m in members], catalog)
+        member_cats = {catalog_for(m).catalog_sha256 for m in members}
+        if len(member_cats) != 1:
+            parser.error(f"ensemble {label} members must share one catalog")
+        scorers[label] = TorchScorer([paths[m] for m in members], catalog_for(members[0]))
     policies.extend(scorers)
     for scorer in scorers.values():
         scorer.encode_context(prepared["suite1"][0][0])  # Warm up before measuring head latency.
-    profile_path = ROOT / "configs/sim_profile_round1_cn.json"
-    profile = json.loads(profile_path.read_text(encoding="utf-8"))
     client = SimClient(args.url, catalog, profile)
     rng = random.Random(HARD_SEED + 1)
     suites = {}
@@ -409,10 +496,14 @@ def main():
         identity = {
             "archive": sha256_file(args.archive_ab), "catalog": catalog.catalog_sha256,
             "profile": sha256_file(profile_path), "seeds": list(CONFIRM), "ensembles": groups,
+            "resimulate_archived": bool(args.resimulate_archived),
+            "only_new_policies": bool(args.only_new_policies),
+            "checkpoint_catalogs": {label: sha256_file(p) for label, p in ckpt_catalog_paths.items()},
             "checkpoints": {label: sha256_file(path) for label, path in paths.items()},
         }
         if progress.is_file():
             suites = load_progress(progress, identity, prepared)
+    resim_targets = ARCHIVE_POLICIES if args.resimulate_archived else ()
     for suite, contexts in prepared.items():
         rows = suites.setdefault(suite, [])
         if rows:
@@ -425,7 +516,9 @@ def main():
                 row = compare_context(sample, record, (baseline, a, b), catalog, profiles, client, rng)
                 row["state_values"] = {"state_value": row["state_value"]}
             try:
-                rows.append(evaluate_new_policies(sample, row, scorers, catalog, client))
+                rows.append(evaluate_new_policies(sample, row, scorers, catalog, client,
+                                                  resimulate_policies=resim_targets,
+                                                  only_new_policies=args.only_new_policies))
             except SimulationError as exc:
                 if progress is not None:
                     write_json_atomic(progress, {"identity": identity, "records": suites})
@@ -440,7 +533,14 @@ def main():
     by_bucket = {name: {bucket: summarize([r for r in rows if r["context"]["bucket"] == bucket], policies)
                         for bucket in sorted({r["context"]["bucket"] for r in rows})} for name, rows in suites.items()}
     write_json_atomic(args.out, {"confirmation_seeds": CONFIRM, "suite1_seed": suite1_seed, "suite2_seed": suite2_seed,
-                                "valuation_target": "maximum confirmed 21-seed win rate across archived and evaluated policies",
+                                "sim_profile": {
+                                    "path": str(profile_path),
+                                    "sha256": sha256_file(profile_path),
+                                    "is_auto_mode": bool(profile.get("is_auto_mode", True)),
+                                    "is_set_mode": bool(profile.get("is_set_mode", False)),
+                                    "is_seman_mode": bool(profile.get("is_seman_mode", False)),
+                                },
+                                "valuation_target": "maximum confirmed 21-seed win rate across evaluated policies",
                                 "checkpoints": {k: str(v) for k, v in paths.items()}, "ensembles": groups,
                                 "ensemble_calibration": "average member probabilities after member global temperature",
                                 "cpu_threads": 1, "summary": summary, "by_bucket": by_bucket, "records": suites})
