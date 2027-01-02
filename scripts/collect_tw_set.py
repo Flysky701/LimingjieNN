@@ -1378,10 +1378,14 @@ class TwFastSimPool:
             chunk = cfgs[i : i + 16]
             try:
                 self.client.simulate_batch_single_runs(chunk)
+            except SimulationTimeoutError:
+                raise
             except Exception:
                 for single in chunk:
                     try:
                         self.client.simulate_batch_single_runs([single])
+                    except SimulationTimeoutError:
+                        raise
                     except Exception:
                         failed += 1
         print(f"[warmup] Warmed {len(valid)} units + {len(seen_sig)} unique (diff,wave) pairs (failed={failed}).")
@@ -1648,6 +1652,7 @@ def run_stage(
     max_seconds: int = 0,
     max_contexts: int = 0,
     resume: bool = False,
+    retry_failed: bool = False,
     skip_warmup: bool = False,
     strict_fail: bool = False,
     calc_stats: int = 1,
@@ -1705,6 +1710,12 @@ def run_stage(
             db_version=catalog.db_version,
             resume=resume,
         )
+        if retry_failed and failed_indices:
+            print(
+                f"[{stage}:w{worker_id}/{num_workers}] --retry-failed enabled: "
+                f"re-queueing {len(failed_indices)} previously failed plan_indices"
+            )
+            failed_indices.clear()
         pending = [
             c for c in assigned
             if int(c["plan_index"]) not in done_indices and int(c["plan_index"]) not in failed_indices
@@ -1722,7 +1733,8 @@ def run_stage(
             elapsed = max(1e-6, time.perf_counter() - t0)
             total_rows = sum(int(m["rows"]) for m in shards_meta.values())
             remaining = len(assigned) - len(done_indices) - len(failed_indices)
-            complete = (remaining == 0)
+            # Never mark complete=True when any failed context exists (merge_tw_shards requires 100% coverage).
+            complete = (remaining == 0 and len(failed_indices) == 0)
             manifest_obj = {
                 "schema_version": 1,
                 "stage": stage,
@@ -1776,7 +1788,7 @@ def run_stage(
             f"done={len(done_indices)}, failed={len(failed_indices)}, pending={len(pending)}"
         )
         if not pending:
-            status = "completed" if not failed_indices else "completed_with_failures"
+            status = "completed" if not failed_indices else "failed_contexts_remaining"
             return flush_manifest_and_receipt(status)
 
         pool.check_ready()
@@ -1955,8 +1967,10 @@ def run_stage(
             buffer_plan_indices.clear()
 
         remaining_after = len(assigned) - len(done_indices) - len(failed_indices)
-        if remaining_after == 0:
-            final_status = "completed" if not failed_indices else "completed_with_failures"
+        if remaining_after == 0 and not failed_indices:
+            final_status = "completed"
+        elif remaining_after == 0 and failed_indices:
+            final_status = "failed_contexts_remaining"
         elif stopped_by_time:
             final_status = "paused_time_budget"
         elif truncated_by_max_ctx:
@@ -2006,6 +2020,16 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--max-seconds", type=int, default=0)
     p_run.add_argument("--max-contexts", type=int, default=0)
     p_run.add_argument("--resume", action="store_true")
+    p_run.add_argument(
+        "--retry-failed",
+        action="store_true",
+        help="With --resume, re-queue previously failed plan_indices instead of skipping them.",
+    )
+    p_run.add_argument(
+        "--allow-failed",
+        action="store_true",
+        help="Return exit code 0 even if failed_contexts > 0 (complete still remains False).",
+    )
     p_run.add_argument("--skip-warmup", action="store_true")
     p_run.add_argument("--strict-fail", action="store_true")
     p_run.add_argument("--calc-stats", type=int, default=1)
@@ -2072,11 +2096,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_seconds=args.max_seconds,
         max_contexts=args.max_contexts,
         resume=args.resume,
+        retry_failed=args.retry_failed,
         skip_warmup=args.skip_warmup,
         strict_fail=args.strict_fail,
         calc_stats=args.calc_stats,
     )
     print(json.dumps(receipt, ensure_ascii=False, indent=2))
+    if receipt["failed_contexts"] > 0 and not args.allow_failed:
+        print(
+            f"[error] Stage {args.stage} worker {args.worker_id} has {receipt['failed_contexts']} failed contexts "
+            f"(status={receipt['status']}, complete={receipt['complete']}). "
+            "Re-run with --resume --retry-failed after resolving the failure cause.",
+            file=sys.stderr,
+        )
+        return 1
     return 0
 
 

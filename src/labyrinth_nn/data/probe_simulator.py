@@ -173,8 +173,9 @@ def run_probe(
     fixed = replace(baseline, use_fixed_random_seed=True, random_seed=12301) if baseline else None
 
     def summary(run: SingleRunResult) -> dict[str, Any]:
-        return {"seed": run.seed, "result": run.result, "battle_frames": run.battle_frames,
-                "total_damage": run.total_damage, "damage_ratio": run.damage_ratio}
+        return {"seed": run.seed, "result": run.result, "outcome_class": run.outcome_class,
+                "battle_frames": run.battle_frames, "total_damage": run.total_damage,
+                "damage_ratio": run.damage_ratio}
 
     def single_runs(*payloads: dict[str, Any]) -> list[SingleRunResult]:
         groups = client.simulate_batch_single_runs((payload, 1) for payload in payloads)
@@ -398,26 +399,34 @@ def run_probe(
         return {"forward": signatures, "reverse": reversed_signatures}
 
     def tw_d7_d10_env_gradient() -> dict[str, Any]:
-        # Prefer a shared wave across D7..D10 (same wave_group_id) so the env-enemy gradient is isolated.
+        # Prefer a high-HP shared wave across D7..D10; otherwise hold a single high-HP quest constant
+        # across LabyrinthDifficulty=7..10 so difficulty env enemies (770900701..770901001) are isolated.
         by_wave: dict[int, dict[int, QuestEntry]] = {}
         for d in TW_D7_D10_DIFFICULTIES:
             for q in by_diff[d]:
                 by_wave.setdefault(q.wave_group_id, {})[d] = q
-        shared = next(
-            (mapping for _, mapping in sorted(by_wave.items()) if len(mapping) == len(TW_D7_D10_DIFFICULTIES)),
-            None,
+        shared_candidates = [
+            mapping for _, mapping in sorted(by_wave.items()) if len(mapping) == len(TW_D7_D10_DIFFICULTIES)
+        ]
+        shared = (
+            max(
+                shared_candidates,
+                key=lambda m: (m[10].bucket == "boss_5f_d5", m[10].wave_total_hp, -m[10].quest_id),
+            )
+            if shared_candidates else None
         )
-        selected: dict[int, QuestEntry] = {}
-        for d in TW_D7_D10_DIFFICULTIES:
-            if shared is not None:
-                selected[d] = shared[d]
-            else:
+        anchor_q: QuestEntry | None = None
+        if shared is None:
+            for d in TW_D7_D10_DIFFICULTIES:
                 _require(bool(by_diff[d]), f"catalog lacks any difficulty-{d} quest")
-                selected[d] = min(by_diff[d], key=lambda q: q.quest_id)
+            d7_pool = [q for q in by_diff[7] if q.bucket == "boss_5f_d5"] or by_diff[7]
+            anchor_q = max(d7_pool, key=lambda q: (q.wave_total_hp, -q.quest_id))
         payloads: list[dict[str, Any]] = []
         for d in TW_D7_D10_DIFFICULTIES:
             env_id = TW_D7_D10_ENV_ENEMY_IDS[d]
-            q_injected = replace(selected[d], enemy_ids=[*selected[d].enemy_ids, env_id])
+            base_q = shared[d] if shared is not None else anchor_q
+            assert base_q is not None
+            q_injected = replace(base_q, enemy_ids=[*base_q.enemy_ids, env_id])
             payload = build_simulate_payload(
                 catalog, client.profile, q_injected, team, difficulty=d,
                 use_fixed_random_seed=True, seed=12501,
@@ -427,7 +436,9 @@ def run_probe(
             payloads.append(payload)
         runs = single_runs(*payloads)
         per_diff = []
+        signatures = []
         for d, payload, run in zip(TW_D7_D10_DIFFICULTIES, payloads, runs, strict=True):
+            signatures.append((run.result, run.outcome_class, run.battle_frames, run.total_damage, tuple(run.enemy_final_hps)))
             per_diff.append({
                 "difficulty": d,
                 "env_enemy_id": TW_D7_D10_ENV_ENEMY_IDS[d],
@@ -436,7 +447,17 @@ def run_probe(
                 **summary(run),
                 **damage_accounting(payload, run),
             })
-        return {"shared_wave": shared is not None, "by_difficulty": per_diff}
+        _require(
+            len(set(signatures)) >= 2,
+            "D7..D10 battles produced identical results across all 4 difficulties "
+            "(difficulty env enemies 770900701..770901001 did not take effect)",
+        )
+        return {
+            "shared_wave": shared is not None,
+            "isolated_anchor_quest_id": anchor_q.quest_id if anchor_q is not None else None,
+            "distinct_outcomes": len(set(signatures)),
+            "by_difficulty": per_diff,
+        }
 
     def tw_d10_limit_time_85s() -> dict[str, Any]:
         d10_85 = [q for q in by_diff[10] if q.limit_time == 85]
@@ -445,22 +466,70 @@ def run_probe(
             d10_85,
             key=lambda q: (q.bucket == "boss_5f_d5", q.wave_total_hp, -q.quest_id),
         )
-        payload = build_simulate_payload(
-            catalog, client.profile, target_q, team, difficulty=10,
-            use_fixed_random_seed=True, seed=12502,
-        )
-        _require(payload["BattleTime"] == 85, f"expected BattleTime=85 for D10 quest {target_q.quest_id}")
-        _require(payload["LabyrinthDifficulty"] == 10, "expected LabyrinthDifficulty=10")
-        run, = single_runs(payload)
         max_frames = 85 * int(FRAMES_PER_SECOND)
-        _require(run.limit_time == 85, f"expected parsed limit_time=85, got {run.limit_time}")
-        _require(0 <= run.battle_frames <= max_frames,
-                 f"D10 85s battle exceeded 5100 frames: {run.battle_frames}")
-        _require(0.0 <= run.rem_time_ratio <= 1.0, "rem_time_ratio out of bounds")
+        all_units = [catalog.units[uid] for uid in catalog.sorted_unit_ids()]
+        sustain_low_dps = [
+            u.unit_id for u in sorted(
+                all_units,
+                key=lambda u: (
+                    -(
+                        int(u.mech_flags.get("heal_or_regen", False))
+                        + int(u.mech_flags.get("barrier_shield", False))
+                        + int(u.mech_flags.get("taunt_decoy", False))
+                    ),
+                    -(u.panel_hp + u.panel_def + u.panel_magic_def),
+                    (u.panel_atk + u.panel_magic_str),
+                    u.unit_id,
+                ),
+            )[:5]
+        ]
+        tank_low_dps = [
+            u.unit_id for u in sorted(
+                all_units,
+                key=lambda u: (
+                    -(u.panel_hp + u.panel_def + u.panel_magic_def),
+                    (u.panel_atk + u.panel_magic_str),
+                    u.unit_id,
+                ),
+            )[:5]
+        ]
+        candidate_teams: list[list[int]] = []
+        for cand in (sustain_low_dps, tank_low_dps, list(team), sustain_low_dps[:1]):
+            if cand and cand not in candidate_teams:
+                candidate_teams.append(cand)
+
+        attempts: list[dict[str, Any]] = []
+        timed_out_pair: tuple[dict[str, Any], SingleRunResult, list[int]] | None = None
+        for idx, cand_team in enumerate(candidate_teams):
+            payload = build_simulate_payload(
+                catalog, client.profile, target_q, cand_team, difficulty=10,
+                use_fixed_random_seed=True, seed=12502 + idx,
+            )
+            _require(payload["BattleTime"] == 85, f"expected BattleTime=85 for D10 quest {target_q.quest_id}")
+            _require(payload["LabyrinthDifficulty"] == 10, "expected LabyrinthDifficulty=10")
+            run, = single_runs(payload)
+            _require(run.limit_time == 85, f"expected parsed limit_time=85, got {run.limit_time}")
+            _require(0 <= run.battle_frames <= max_frames,
+                     f"D10 85s battle exceeded {max_frames} frames: {run.battle_frames}")
+            _require(0.0 <= run.rem_time_ratio <= 1.0, "rem_time_ratio out of bounds")
+            attempts.append({"team_unit_ids": cand_team, **summary(run)})
+            if run.outcome_class == 1:
+                timed_out_pair = (payload, run, cand_team)
+                break
+
+        _require(
+            timed_out_pair is not None,
+            f"D10 85s probe never reached genuine timeout (outcome_class=1); cannot verify 85s cutoff: {attempts}",
+        )
+        payload, run, chosen_team = timed_out_pair
+        _require(run.outcome_class == 1 and 0 < run.battle_frames <= max_frames,
+                 f"D10 timeout verification failed: outcome_class={run.outcome_class}, frames={run.battle_frames}")
         return {
             "quest_id": target_q.quest_id,
             "limit_time": run.limit_time,
             "max_frames": max_frames,
+            "team_unit_ids": chosen_team,
+            "attempts": attempts,
             **summary(run),
             **damage_accounting(payload, run),
         }

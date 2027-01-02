@@ -951,7 +951,8 @@ class S3ActiveMiningTests(unittest.TestCase):
         )
         w01_rows = [json.loads(l) for l in (s3_ext_out / "s3_plan_w01.jsonl").read_text(encoding="utf-8").splitlines()]
         self.assertTrue(all(not (bad_units & set(r["payload"]["team_unit_ids"])) for r in w01_rows))
-        bad_row = dict(w01_rows[0], payload=dict(w01_rows[0]["payload"], team_unit_ids=[137401, *w01_rows[0]["payload"]["team_unit_ids"][1:]]))
+        target_row = next(r for r in w01_rows if 137401 in r["payload"]["owned_unit_ids"])
+        bad_row = dict(target_row, payload=dict(target_row["payload"], team_unit_ids=[137401, *target_row["payload"]["team_unit_ids"][1:]]))
         with self.assertRaisesRegex(ValueError, "excluded simulator unit"):
             verify_s3_plan(
                 sidecar=s3_ext["sidecar"],

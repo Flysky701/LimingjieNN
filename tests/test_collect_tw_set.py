@@ -40,6 +40,7 @@ from labyrinth_nn.data.sim_client import (
     RELIC_EFFECT_ENEMY_ID,
     SimClient,
     SimulationConfig,
+    SimulationTimeoutError,
 )
 
 
@@ -316,10 +317,16 @@ class _MockTwSimServer:
         *,
         break_d10_timer: bool = False,
         break_enhance_delta: bool = False,
+        ignore_difficulty: bool = False,
+        force_d10_fast_win: bool = False,
+        fail_quest_ids: set[int] | None = None,
     ):
         self.catalog = catalog
         self.break_d10_timer = break_d10_timer
         self.break_enhance_delta = break_enhance_delta
+        self.ignore_difficulty = ignore_difficulty
+        self.force_d10_fast_win = force_d10_fast_win
+        self.fail_quest_ids: set[int] = set(fail_quest_ids or ())
         self.lock = threading.Lock()
         self.seen_payloads: list[dict[str, Any]] = []
         self._rand_counter = 800000
@@ -353,6 +360,10 @@ class _MockTwSimServer:
 
                 responses = []
                 for req in body:
+                    qid_req = int(req.get("LabyrinthQuestId", 0))
+                    if qid_req in parent.fail_quest_ids:
+                        responses.append({"Success": False, "Message": f"injected failure for quest {qid_req}"})
+                        continue
                     settings = req.get("Settings") or {}
                     fixed = bool(settings.get("UseFixedRandomSeed", False))
                     if fixed:
@@ -363,6 +374,7 @@ class _MockTwSimServer:
                             seed = parent._rand_counter
 
                     diff = int(req.get("LabyrinthDifficulty", 10))
+                    eff_diff = 7 if parent.ignore_difficulty else diff
                     battle_time = int(req.get("BattleTime", 90))
                     team = sorted(int(u["unitId"]) for u in req.get("PlayerList", []))
                     guild_enemies = [int(e) for e in req.get("GuildEnemyList", [])]
@@ -380,7 +392,7 @@ class _MockTwSimServer:
 
                     h = int(
                         hashlib.sha256(
-                            f"{diff}|{team}|{guild_enemies}|{relics}|{seed}|{is_set}|{is_auto}".encode("utf-8")
+                            f"{eff_diff}|{team}|{guild_enemies}|{relics}|{seed}|{is_set}|{is_auto}".encode("utf-8")
                         ).hexdigest()[:8],
                         16,
                     )
@@ -393,17 +405,21 @@ class _MockTwSimServer:
                         relic_bonus += 150
                     mode_bonus = 110 if is_set and not is_auto else 0
 
-                    if battle_time == 85 and parent.break_d10_timer:
+                    if battle_time == 85 and parent.force_d10_fast_win:
+                        result = 0
+                        frames = 600
+                        rem_frac = 0.0
+                    elif battle_time == 85 and parent.break_d10_timer:
                         result = 2
                         frames = 5400  # Deliberately violates 85s <= 5100 frames
                         rem_frac = 0.25
                     else:
                         # Non-win ratio on boss/hard or deterministic loss branch so damage_ratio probes exercise partial HP
-                        base_frames = 2200 + (diff - 7) * 320 - enhance_bonus - relic_bonus - mode_bonus + (h % 380)
-                        if guild_enemies == [51000501] and diff >= 9 and not (50003 in relics and gold >= 10000):
+                        base_frames = 2200 + (eff_diff - 7) * 320 - enhance_bonus - relic_bonus - mode_bonus + (h % 380)
+                        if guild_enemies == [51000501] and (eff_diff >= 9 or battle_time == 85) and not (50003 in relics and gold >= 10000):
                             result = 2
                             frames = limit_frames
-                            rem_frac = max(0.05, min(0.85, 0.45 + (diff - 7) * 0.08 - (enhance_bonus + relic_bonus + mode_bonus) / 2500.0))
+                            rem_frac = max(0.05, min(0.85, 0.45 + (eff_diff - 7) * 0.08 - (enhance_bonus + relic_bonus + mode_bonus) / 2500.0))
                         elif base_frames < limit_frames - 200 and (h % 4 != 0):
                             result = 0
                             frames = max(300, base_frames)
@@ -411,7 +427,7 @@ class _MockTwSimServer:
                         else:
                             result = 2 if (h % 2 == 0) else 1
                             frames = limit_frames if result == 2 else max(600, limit_frames - 500)
-                            rem_frac = max(0.08, min(0.85, 0.35 + (diff - 7) * 0.06 - (enhance_bonus + relic_bonus + mode_bonus) / 2500.0))
+                            rem_frac = max(0.08, min(0.85, 0.35 + (eff_diff - 7) * 0.06 - (enhance_bonus + relic_bonus + mode_bonus) / 2500.0))
 
                     snapshots = []
                     total_final = 0
@@ -587,13 +603,20 @@ class TestTwSimClientAndSampler(unittest.TestCase):
             client = SimClient(srv.url, self.catalog, self.profile)
             report = run_probe(client, bench_count=4, tw_d7_d10=True)
             self.assertTrue(report["passed"], json.dumps(report, ensure_ascii=False, indent=2))
-            check_names = {c["name"] for c in report["checks"]}
+            by_name = {c["name"]: c for c in report["checks"]}
             self.assertTrue({
                 "tw_d7_d10_env_gradient",
                 "tw_d10_limit_time_85s",
                 "tw_enhance_nodes_41_vs_81",
                 "tw_high_risk_units_and_relics",
-            }.issubset(check_names))
+            }.issubset(by_name))
+            # Verify outcome_class is emitted and D10 timeout truly hit outcome_class == 1
+            self.assertEqual(by_name["tw_d10_limit_time_85s"]["details"]["outcome_class"], 1)
+            self.assertLessEqual(by_name["tw_d10_limit_time_85s"]["details"]["battle_frames"], 5100)
+            grad_details = by_name["tw_d7_d10_env_gradient"]["details"]
+            self.assertGreaterEqual(grad_details["distinct_outcomes"], 2)
+            for item in grad_details["by_difficulty"]:
+                self.assertIn("outcome_class", item)
 
         with _MockTwSimServer(self.catalog, break_d10_timer=True) as srv_bad_timer:
             client = SimClient(srv_bad_timer.url, self.catalog, self.profile)
@@ -601,6 +624,22 @@ class TestTwSimClientAndSampler(unittest.TestCase):
             self.assertFalse(report["passed"])
             by_name = {c["name"]: c for c in report["checks"]}
             self.assertFalse(by_name["tw_d10_limit_time_85s"]["passed"])
+
+        # Anti-false-positive gate #1: early victory on D10 (never times out) must FAIL
+        with _MockTwSimServer(self.catalog, force_d10_fast_win=True) as srv_fast_win:
+            client = SimClient(srv_fast_win.url, self.catalog, self.profile)
+            report = run_probe(client, bench_count=4, tw_d7_d10=True)
+            self.assertFalse(report["passed"])
+            by_name = {c["name"]: c for c in report["checks"]}
+            self.assertFalse(by_name["tw_d10_limit_time_85s"]["passed"])
+
+        # Anti-false-positive gate #2: server ignoring LabyrinthDifficulty (4 identical D7-D10 results) must FAIL
+        with _MockTwSimServer(self.catalog, ignore_difficulty=True) as srv_flat_diff:
+            client = SimClient(srv_flat_diff.url, self.catalog, self.profile)
+            report = run_probe(client, bench_count=4, tw_d7_d10=True)
+            self.assertFalse(report["passed"])
+            by_name = {c["name"]: c for c in report["checks"]}
+            self.assertFalse(by_name["tw_d7_d10_env_gradient"]["passed"])
 
         with _MockTwSimServer(self.catalog, break_enhance_delta=True) as srv_bad_enh:
             client = SimClient(srv_bad_enh.url, self.catalog, self.profile)
@@ -1016,6 +1055,94 @@ class TestTwPlanCollectAndMerge(unittest.TestCase):
                     worker_dirs=[base_raw_dir],
                     out_dir=tmp / "m_tamper",
                 )
+
+    def test_failed_context_complete_false_nonzero_exit_and_retry_failed(self) -> None:
+        with TemporaryDirectory() as td:
+            tmp = Path(td)
+            cat_path = tmp / "catalog.json"
+            self.catalog.save(cat_path)
+            plans_dir = tmp / "plans"
+            tw_col.build_plans(
+                self.catalog,
+                self.profile,
+                profile_sha=self.profile_sha,
+                out_dir=plans_dir,
+                tier=1,
+                seed=20270102,
+                sealed_per_diff=1,
+                sealed_teams=4,
+                ab_per_diff=2,
+                base_t1_per_diff=1,
+                base_t1_teams=4,
+                new_units_per_unit=1,
+                new_units_teams=8,
+                new_units_with_focus=5,
+                focus_units=self.focus_units[:2],
+            )
+            eval_plan_path = plans_dir / "tw_eval_plan.json"
+            eval_plan = json.loads(eval_plan_path.read_text(encoding="utf-8"))
+            fail_qid = int(eval_plan["sealed"]["contexts"][0]["quest_id"])
+            raw_dir = tmp / "raw" / "tw_sealed"
+
+            with _MockTwSimServer(self.catalog, fail_quest_ids={fail_qid}) as srv:
+                base_argv = [
+                    "run",
+                    "--plan", str(eval_plan_path),
+                    "--stage", "tw_sealed",
+                    "--catalog", str(cat_path),
+                    "--profile", str(self.profile_path),
+                    "--sim-url", srv.url,
+                    "--out-dir", str(raw_dir),
+                    "--workers", "2",
+                    "--batch-size", "8",
+                    "--skip-warmup",
+                ]
+                # 1) Initial run hits injected failure -> must exit 1 and mark complete=False
+                rc1 = tw_col.main(base_argv)
+                self.assertEqual(rc1, 1)
+                rec1 = json.loads((raw_dir / "worker_0" / "receipt.json").read_text(encoding="utf-8"))
+                self.assertFalse(rec1["complete"])
+                self.assertGreater(rec1["failed_contexts"], 0)
+                self.assertEqual(rec1["status"], "failed_contexts_remaining")
+
+                # 2) Re-running --resume WITHOUT --retry-failed must still keep complete=False and exit 1
+                rc2 = tw_col.main([*base_argv, "--resume"])
+                self.assertEqual(rc2, 1)
+                rec2 = json.loads((raw_dir / "worker_0" / "receipt.json").read_text(encoding="utf-8"))
+                self.assertFalse(rec2["complete"])
+                self.assertEqual(rec2["failed_contexts"], rec1["failed_contexts"])
+
+                # 3) Resolve failure and re-run with --resume --retry-failed -> retries failed indices and completes!
+                srv.fail_quest_ids.clear()
+                rc3 = tw_col.main([*base_argv, "--resume", "--retry-failed"])
+                self.assertEqual(rc3, 0)
+                rec3 = json.loads((raw_dir / "worker_0" / "receipt.json").read_text(encoding="utf-8"))
+                self.assertTrue(rec3["complete"])
+                self.assertEqual(rec3["failed_contexts"], 0)
+                self.assertEqual(rec3["status"], "completed")
+
+            merged = tw_merge.merge_stage_shards(
+                plan_path=eval_plan_path,
+                stage="tw_sealed",
+                worker_dirs=[raw_dir],
+                out_dir=tmp / "merged",
+                eval_plan_path=eval_plan_path,
+            )
+            self.assertEqual(merged["completed_contexts"], 4)
+
+    def test_warmup_propagates_simulation_timeout_immediately(self) -> None:
+        pool = tw_col.TwFastSimPool("http://127.0.0.1:18080", self.catalog, self.profile, workers=2)
+        calls = 0
+
+        def fake_sim(_batch: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            raise SimulationTimeoutError("simulated timeout")
+
+        pool.client.simulate_batch_single_runs = fake_sim  # type: ignore[method-assign]
+        with self.assertRaises(SimulationTimeoutError):
+            pool.warmup_all()
+        self.assertEqual(calls, 1)
 
     @staticmethod
     def _read_merged_rows(merged_dir: Path, manifest_name: str) -> list[dict[str, Any]]:

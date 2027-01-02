@@ -164,20 +164,25 @@ else
   fi
 fi
 
-# 3) Unpack server into fast local workdir (re-unpack if zip SHA changed)
+# 3) Unpack server into fast local workdir (always stop and force-overwrite binary when zip SHA changes)
 ZIP_SHA="$(sha256sum < "$ZIP_PATH" | awk '{print $1}')"
 UNPACKED_ZIP_SHA_FILE="$WORK_DIR/.server_zip_sha256"
 if [[ ! -x "$WORK_DIR/PCRCalculatorServer" || ! -f "$UNPACKED_ZIP_SHA_FILE" || "$(cat "$UNPACKED_ZIP_SHA_FILE")" != "$ZIP_SHA" ]]; then
   echo "[setup] Unpacking $ZIP_PATH -> $WORK_DIR"
-  rm -rf "$WORK_DIR/publish" "$UNPACKED_ZIP_SHA_FILE"
-  unzip -q -o "$ZIP_PATH" -d "$WORK_DIR"
-  if [[ ! -f "$WORK_DIR/PCRCalculatorServer" ]]; then
-    NESTED_BIN="$(find "$WORK_DIR" -maxdepth 3 -type f -name 'PCRCalculatorServer' | head -n 1 || true)"
-    if [[ -n "$NESTED_BIN" ]]; then
-      NESTED_DIR="$(dirname "$NESTED_BIN")"
-      cp -a "$NESTED_DIR/." "$WORK_DIR/"
-    fi
+  stop_server
+  rm -rf "$WORK_DIR/publish" "$WORK_DIR/PCRCalculatorServer" "$UNPACKED_ZIP_SHA_FILE"
+  UNPACK_TMP="$(mktemp -d "${WORK_DIR}/.unpack.XXXXXX")"
+  trap 'rm -rf "$UNPACK_TMP"' EXIT
+  unzip -q -o "$ZIP_PATH" -d "$UNPACK_TMP"
+  NESTED_BIN="$(find "$UNPACK_TMP" -maxdepth 3 -type f -name 'PCRCalculatorServer' | head -n 1 || true)"
+  if [[ -z "$NESTED_BIN" ]]; then
+    echo "[error] Unpacked server zip contains no PCRCalculatorServer binary: $ZIP_PATH" >&2
+    exit 1
   fi
+  NESTED_DIR="$(dirname "$NESTED_BIN")"
+  cp -a "$NESTED_DIR/." "$WORK_DIR/"
+  rm -rf "$UNPACK_TMP"
+  trap - EXIT
   chmod +x "$WORK_DIR/PCRCalculatorServer"
   printf '%s\n' "$ZIP_SHA" > "$UNPACKED_ZIP_SHA_FILE"
 fi
