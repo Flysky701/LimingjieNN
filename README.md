@@ -162,6 +162,7 @@ python -m labyrinth_nn.catalog.compare_catalogs `
 | [r2b_cross_vpi_seed43 发布说明](models/r2b_cross_vpi_seed43/README.md) | ONNX v2（Cross-Rerank + VPI）发布包指标与契约说明 |
 | [s4_m2b_r1_seed43 发布说明](models/s4_m2b_r1_seed43/README.md) | ONNX v1 单模型基线发布包说明 |
 | [云端训练与自动监督任务书](TASK.md) | 云端目录约定、各轮基线记录、封存发布门禁与算力储备 |
+| [台服 D7–D10 纯 SET 训练方案](docs/TW_D7_D10_TRAINING_PLAN.md) | 台服 `tw_620030` D7–D10 纯 SET 单机（7800X3D + 4070 Ti Super）云端 Agent 端到端执行手册 |
 | [自动监督规则](docs/AGENT_SUPERVISION_RULES.md) | 云端自动化训练监督约束与异常停机规范 |
 | [LimingjieDesktop 桌面客户端](https://github.com/Flysky701/LimingjieDesktop) | Windows 桌面端源码、便携包发布与[开发说明](https://github.com/Flysky701/LimingjieDesktop/blob/main/docs/DEVELOPMENT.md) |
 

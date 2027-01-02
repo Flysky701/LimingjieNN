@@ -2,7 +2,7 @@
 
 本任务书面向 **Google Colab / 云端 GPU** 运行环境及自动监督 Agent，记录云端目录约定、截至 Round 3 的完成基线、阶段门禁与 **20 CC 储备**。
 
-> 执行脚本与 Cell 入口以 [notebooks/colab_labyrinth_pipeline.ipynb](notebooks/colab_labyrinth_pipeline.ipynb)、[scripts/colab_setup_simulator.sh](scripts/colab_setup_simulator.sh) 及 `configs/*.json` 为准；执行规则见 [自动监督规则](docs/AGENT_SUPERVISION_RULES.md)。
+> 执行脚本与 Cell 入口以 [notebooks/colab_labyrinth_pipeline.ipynb](notebooks/colab_labyrinth_pipeline.ipynb)、[scripts/colab_setup_simulator.sh](scripts/colab_setup_simulator.sh) 及 `configs/*.json` 为准；执行规则见 [自动监督规则](docs/AGENT_SUPERVISION_RULES.md)；台服 D7–D10 单机（7800X3D + RTX 4070 Ti Super）纯 SET 训练与云端 Agent 自动监督方案见 [docs/TW_D7_D10_TRAINING_PLAN.md](docs/TW_D7_D10_TRAINING_PLAN.md)。
 >
 > **跨仓定位**：桌面端模块边界、已知限制与实机验证清单维护在 [LimingjieDesktop/docs/KNOWN_LIMITATIONS.md](https://github.com/Flysky701/LimingjieDesktop/blob/main/docs/KNOWN_LIMITATIONS.md) 与 [LimingjieDesktop/docs/DEVELOPMENT.md](https://github.com/Flysky701/LimingjieDesktop/blob/main/docs/DEVELOPMENT.md)。
 
@@ -46,6 +46,7 @@
   - 从 R3 `best.pt` 按实体 ID 精确重映射热启（14 名顺移角色对齐、新增 `136301/136401` 零初始化、冻结 `epistemic_log_std`），本地 RTX 5070 `bf16` 训练 12 epoch（最佳 ep 10，全局 `T = 1.6102`），发布 `r4_cn_set_v3_a128_b128_s45`。
   - 256 场景纯 SET A/B 基准（21 确认种子）：综合确认胜率 **91.44%** vs 旧 AUTO R3 **90.94%**（Suite 1 **99.22%** / 0.0000 Regret），局面估值 MAE **0.0345** vs `0.1336`；纯 SET S4 封存测试集（22,419 条）全局温度 AUROC **0.98654** / ECE **0.01524** / 胜率 Brier **0.03655**，`p_win_epistemic_std` Spearman **0.9371**。
   - 双塔合计 **9,958,185 字节（< 10,000,000 B）**，Windows/Linux CPU ORT 1.32.0 黄金串联 `max_abs_diff = 8.583e-06 / 9.060e-06 < 1e-4`，单线程 CPU 延迟 Tower A p95 **1.67 ms**、Tower B 64 队 p95 **8.06 ms**、512 候选估算 p95 **66.16 ms**。交付包见 [models/r4_cn_set_v3_a128_b128_s45/](models/r4_cn_set_v3_a128_b128_s45/README.md)。
+- [ ] **TW D7–D10 纯 SET（台服 `tw_620030`）**：在专用单机（Ryzen 7 7800X3D + RTX 4070 Ti Super 16 GB）由云端自动监督 Agent 端到端执行（锁定 `master_tw_unhash_620030_2026-12-28.db`、`PCRCalculator` `5ab6e77` + 补丁、`10070600` JP 底库、D7–D10 过滤目录、Tier 1 169k 行 / 553k 子局 + Plan A/B/C 双轨决胜 + 可选 Tier 2 与 Phase 2 蒸馏）；完整可执行手册与唯一回执规范见 [docs/TW_D7_D10_TRAINING_PLAN.md](docs/TW_D7_D10_TRAINING_PLAN.md)。
 - [ ] **Phase 5 · Path B 离线真实地图回放基准**：待客户端提供脱敏 `replays.jsonl` 后在 `env/run_env.py` 执行对照。
 
 ---
