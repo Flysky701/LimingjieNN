@@ -1275,7 +1275,17 @@ def run_train(args) -> None:
         best_epoch = int(st["best_epoch"])
         history = list(st.get("history", ()))
         warm_start_info = st.get("warm_start")
-        print(f"[resume] Verified provenance & resumed at epoch {start_epoch}, best_score={best_score:.2f} (ep {best_epoch})")
+        saved_epi_status = st.get("epistemic_head_status")
+        saved_epi_mode = st.get("epistemic_head_mode")
+        if saved_epi_status is not None or saved_epi_mode is not None:
+            epistemic_head_status = str(saved_epi_status or saved_epi_mode)
+            epistemic_head_mode = str(saved_epi_mode or saved_epi_status)
+        elif (config.use_v3_heads and config.distill_epistemic_weight == 0.0
+              and _has_trained_epistemic_head(model, warm_start_info)):
+            epistemic_head_mode = "frozen_warm_start"
+            epistemic_head_status = "frozen_warm_start"
+        print(f"[resume] Verified provenance & resumed at epoch {start_epoch}, best_score={best_score:.2f} "
+              f"(ep {best_epoch}, epistemic={epistemic_head_status})")
 
     for epoch in range(start_epoch, config.epochs):
         train_ds.set_epoch(epoch)

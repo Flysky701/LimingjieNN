@@ -988,6 +988,85 @@ class TwD7D10PipelineTests(unittest.TestCase):
             self.assertEqual(ckpt_p2["epistemic_head_status"], "distilled")
             self.assertGreater(float(ckpt_p2["model"]["tower_b.epistemic_log_std.weight"].abs().max().item()), 0.0)
 
+    def test_plan_a_warm_start_auto_resume_preserves_frozen_epistemic_status_and_weights(self):
+        from train_round3_colab import PRESETS
+
+        old_cat = _make_synthetic_v2_catalog()
+        tw_cat = self._make_tw_d7_d10_catalog()
+        uids = tw_cat.sorted_unit_ids()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old_cat_path = old_cat.save(root / "cn_cat.json")
+            tw_cat_path = tw_cat.save(root / "tw_cat.json")
+            samples = root / "tw_samples.jsonl"
+            rows = []
+            for s_idx, split in enumerate(("train", "val_select", "val_calib")):
+                for k, (diff, qid, bucket) in enumerate((
+                    (7, 770113702, "normal"),
+                    (10, 770534101, "boss_5f_d5"),
+                )):
+                    rows.append({
+                        "sample_id": f"twa_{split}_{k}", "round_id": "tw_base_t1", "split": split,
+                        "db_version": tw_cat.db_version, "quest_id": qid, "bucket": bucket,
+                        "area": tw_cat.quests[qid].area, "difficulty": diff,
+                        "alpha_rupee": 1500 + s_idx * 100 + k, "outcome_counts": [3 - k, 0, k + 1],
+                        "mean_damage_ratio": 0.9, "mean_win_rem_time": 0.6,
+                        "team_unit_ids": uids[k : k + 5], "owned_unit_ids": uids,
+                        "context_id": f"ctx_a_{split}_{k}",
+                    })
+            samples.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+            # Build CN R4-like source checkpoint (max_difficulties=10) with trained non-zero epistemic head.
+            old_cfg = CriticConfig.from_dict({**PRESETS["diag_v3_loss"], "max_difficulties": 10}, old_cat)
+            old_model = TwoTowerBattleCritic(old_cfg)
+            with torch.no_grad():
+                old_model.tower_b.epistemic_log_std.weight.fill_(0.07)
+                old_model.tower_b.epistemic_log_std.bias.fill_(-3.2)
+            expected_epi_w = old_model.tower_b.epistemic_log_std.weight.detach().clone()
+            expected_epi_b = old_model.tower_b.epistemic_log_std.bias.detach().clone()
+            cn_ckpt = root / "cn_r4_best.pt"
+            torch.save({
+                "catalog_sha256": old_cat.catalog_sha256,
+                "config": old_cfg.to_dict(),
+                "model": old_model.state_dict(),
+                "epistemic_head_mode": "frozen_warm_start",
+                "epistemic_head_status": "frozen_warm_start",
+            }, cn_ckpt)
+
+            run_dir = root / "plan_a_run"
+            common_args = [
+                "train", "--preset", "tw_a128_b128", "--catalog", str(tw_cat_path),
+                "--samples", str(samples), "--out-dir", str(run_dir),
+                "--device", "cpu", "--amp-dtype", "none", "--num-workers", "0",
+                "--epochs", "2", "--batch-size", "4", "--max-steps", "1", "--auto-resume",
+            ]
+            # First leg: warm-start and run epoch 0, then simulate interruption before epoch 1 by truncating last.pt.
+            round3_main([
+                *common_args,
+                "--init-from-checkpoint", str(cn_ckpt), "--init-from-catalog", str(old_cat_path),
+            ])
+            last_st = torch.load(run_dir / "last.pt", map_location="cpu", weights_only=False)
+            self.assertEqual(last_st["epistemic_head_status"], "frozen_warm_start")
+            self.assertEqual(last_st["epistemic_head_mode"], "frozen_warm_start")
+            # Rewind epoch to 0 so the resumed run actually executes epoch 1.
+            last_st["epoch"] = 0
+            last_st["history"] = last_st["history"][:1]
+            torch.save(last_st, run_dir / "last.pt")
+
+            # Second leg: resume WITHOUT --init-from-checkpoint; must preserve frozen_warm_start & exact weights.
+            round3_main(common_args)
+            resumed_best = torch.load(run_dir / "best.pt", map_location="cpu", weights_only=True)
+            resumed_last = torch.load(run_dir / "last.pt", map_location="cpu", weights_only=True)
+            resumed_summary = json.loads((run_dir / "train_summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(resumed_best["epistemic_head_status"], "frozen_warm_start")
+            self.assertEqual(resumed_best["epistemic_head_mode"], "frozen_warm_start")
+            self.assertEqual(resumed_last["epistemic_head_status"], "frozen_warm_start")
+            self.assertEqual(resumed_summary["epistemic_head_status"], "frozen_warm_start")
+            self.assertEqual(resumed_summary["epistemic_head_mode"], "frozen_warm_start")
+            self.assertTrue(torch.equal(resumed_best["model"]["tower_b.epistemic_log_std.weight"], expected_epi_w))
+            self.assertTrue(torch.equal(resumed_best["model"]["tower_b.epistemic_log_std.bias"], expected_epi_b))
+            self.assertIsNotNone(resumed_summary.get("warm_start"))
+
     def test_evaluate_utility_metrics_uses_true_d10_85s_limit_time(self):
         from torch.utils.data import DataLoader
         from train_round3_colab import Round3Dataset, evaluate_utility_metrics
