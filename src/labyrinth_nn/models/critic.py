@@ -44,7 +44,7 @@ class CriticConfig:
     relic_max_len: int = 32
     roster_max_len: int = 64
     max_areas: int = 16
-    max_difficulties: int = 10
+    max_difficulties: int = 16
     use_global_feats: bool = True
     use_pos_bias: bool = True
     use_static_feats: bool = True
@@ -148,6 +148,7 @@ class CriticConfig:
                 values.setdefault("enemy_feat_dim", len(catalog.enemy_feat_names))
             if values.get("use_relic_static_feats") and catalog.relic_feat_names:
                 values.setdefault("relic_feat_dim", len(catalog.relic_feat_names))
+            values.setdefault("max_difficulties", max(16, catalog.max_difficulty + 1))
         return cls(**values)
 
     @classmethod

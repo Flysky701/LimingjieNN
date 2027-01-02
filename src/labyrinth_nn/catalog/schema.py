@@ -253,6 +253,7 @@ class QuestEntry:
     bucket: str
     is_difficulty5_boss: bool = False
     quest_name: str = ""
+    difficulty: int = 0
 
 
 @dataclass
@@ -372,6 +373,12 @@ class FeatureCatalog:
             if is_v1:
                 row.pop("static_feats", None)
             relics_dict[str(k)] = row
+        quests_dict = {}
+        for k, v in sorted(self.quests.items()):
+            row = asdict(v)
+            if int(row.get("difficulty") or 0) <= 0:
+                row.pop("difficulty", None)
+            quests_dict[str(k)] = row
         payload = {
             "schema_version": self.schema_version,
             "db_version": self.db_version,
@@ -381,7 +388,7 @@ class FeatureCatalog:
             "max_difficulty": self.max_difficulty,
             "units": {str(k): asdict(v) for k, v in sorted(self.units.items())},
             "enemies": {str(k): asdict(v) for k, v in sorted(self.enemies.items())},
-            "quests": {str(k): asdict(v) for k, v in sorted(self.quests.items())},
+            "quests": quests_dict,
             "relics": relics_dict,
             "guilds": {str(k): asdict(v) for k, v in sorted(self.guilds.items())},
             "score_settings": {

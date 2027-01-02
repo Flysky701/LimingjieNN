@@ -43,10 +43,70 @@ STANDARD_DOT_AILMENT_IDS = {10, 11, 12, 13, 20, 28, 33, 35, 36, 43, 48, 53}
 STANDARD_CC_AILMENT_IDS = (set(range(1, 10)) - {2}) | {
     14, 15, 16, 19, 23, 25, 26, 27, 30, 34, 37, 38, 50, 52, 55,
 }
+SPECIAL_DUAL_EX_UNIT_IDS = frozenset({322702})
+MISORA_UNIT_ID_PREFIX = 3137
+ROBOT_EX_UNIT_ID_MIN = 261000
+ROBOT_EX_UNIT_ID_MAX = 266999
 
 
 def _number(row: Row, key: str) -> int:
     return int(row.get(key) or 0)
+
+
+def _skill_action_ids(skill: Row) -> list[int]:
+    """Read all positive action_* columns (action_1..action_20+) dynamically."""
+    actions: list[int] = []
+    for col, value in skill.items():
+        if col.startswith("action_") and col[7:].isdigit():
+            aid = int(value or 0)
+            if aid > 0:
+                actions.append(aid)
+    return actions
+
+
+def infer_quest_difficulties(quest_id: int, quest_type: int, max_difficulty: int = 10) -> tuple[int, ...]:
+    """Infer valid difficulty level(s) for a labyrinth quest purely from DB quest_id and quest_type."""
+    area = (quest_id // 100000) % 100
+    mid = (quest_id // 100) % 1000
+    end = quest_id % 100
+    cap = max(1, int(max_difficulty))
+
+    def _clamp(ds: Iterable[int]) -> tuple[int, ...]:
+        return tuple(d for d in ds if 1 <= d <= cap)
+
+    if quest_type == 1:
+        if 101 <= mid <= 136 and end == 1:
+            start = 1 if area <= 3 else 2
+            return _clamp(range(start, 6))
+        if 137 <= mid <= 172 and 1 <= end <= 5:
+            return _clamp((5 + end,))
+    elif quest_type == 2:
+        if 201 <= mid <= 212 and end == 1:
+            start = 1 if area <= 3 else 2
+            return _clamp(range(start, 6))
+        if area <= 3:
+            if 213 <= mid <= 224 and 1 <= end <= 5:
+                return _clamp((5 + end,))
+        else:
+            if 213 <= mid <= 214 and end == 1:
+                return _clamp((5,))
+            if 215 <= mid <= 228 and 1 <= end <= 5:
+                return _clamp((5 + end,))
+    elif quest_type == 3:
+        if 301 <= mid <= 305:
+            if area == 3 and end == 1:
+                return _clamp((1,))
+            if (area == 3 and end == 2) or (area >= 4 and end == 1):
+                return _clamp((2,))
+        elif mid >= 306 and end == 1:
+            return _clamp((2 + (mid - 301) // 5,))
+    return ()
+
+
+def infer_quest_difficulty(quest_id: int, quest_type: int, max_difficulty: int = 10) -> int:
+    """Return the unique difficulty (1..max_difficulty) for a quest, or 0 if shared/unknown."""
+    diffs = infer_quest_difficulties(quest_id, quest_type, max_difficulty=max_difficulty)
+    return diffs[0] if len(diffs) == 1 else 0
 
 
 def _rows(db: sqlite3.Connection, table: str, *, required: bool = False) -> list[Row]:
@@ -186,8 +246,7 @@ def _read_units(db: sqlite3.Connection, *, schema_version: int = 1) -> dict[int,
         action_ids = {
             action_id
             for skill_id in skill_ids
-            for slot in range(1, 11)
-            if (action_id := _number(skills.get(skill_id, {}), f"action_{slot}")) > 0
+            for action_id in _skill_action_ids(skills.get(skill_id, {}))
         }
         action_flags = [flags_by_action[aid] for aid in action_ids if aid in flags_by_action]
         flags = {
@@ -210,8 +269,8 @@ def _read_units(db: sqlite3.Connection, *, schema_version: int = 1) -> dict[int,
                             opening_skill_ids.add(sid)
                             opening_skill_ids |= rf_skills.get(sid, set())
             opening_aids = {
-                aid for sid in opening_skill_ids for slot in range(1, 11)
-                if (aid := _number(skills.get(sid, {}), f"action_{slot}")) > 0
+                aid for sid in opening_skill_ids
+                for aid in _skill_action_ids(skills.get(sid, {}))
             }
             opening_accel = any(
                 (aid in flags_by_action and flags_by_action[aid][5])  # tp_charge
@@ -311,8 +370,27 @@ def _normalize_enemies(enemies: dict[int, EnemyEntry], environment: set[int], *,
         e.static_feats = feats
 
 
+def _classify_ex_bucket(valid: list[EnemyEntry], names: list[str]) -> str:
+    """Classify EX quests primarily by objective enemy unit_id, with CN/TW text fallback for synthetic DBs."""
+    unit_ids = [e.unit_id for e in valid]
+    if any(uid in SPECIAL_DUAL_EX_UNIT_IDS or uid // 100 == MISORA_UNIT_ID_PREFIX for uid in unit_ids):
+        return "special_dual_ex"
+    if any(ROBOT_EX_UNIT_ID_MIN <= uid <= ROBOT_EX_UNIT_ID_MAX for uid in unit_ids):
+        return "robot_ex"
+    if any(kw in name for name in names for kw in ("黄蜂女王", "胡蜂女王", "美空")):
+        return "special_dual_ex"
+    if any(kw in name for name in names for kw in ("·遗物", "‧遠古遺物", "·遺物", "‧遗物")):
+        return "robot_ex"
+    return "other_ex"
+
+
 def _read_quests(
-    db: sqlite3.Connection, enemies: dict[int, EnemyEntry], environment: set[int]
+    db: sqlite3.Connection,
+    enemies: dict[int, EnemyEntry],
+    environment: set[int],
+    *,
+    max_difficulty: int = 5,
+    difficulty_range: tuple[int, int] | None = None,
 ) -> tuple[dict[int, QuestEntry], dict[str, list[int]]]:
     waves = _index(_rows(db, "labyrinth_wave_group_data", required=True), "wave_group_id")
     displays = _index(_rows(db, "labyrinth_quest_data_display"), "quest_id")
@@ -331,6 +409,15 @@ def _read_quests(
             continue
         area = (qid // 100000) % 100
         quest_type = int(row["quest_type"])
+        if difficulty_range is not None:
+            min_d, max_d = difficulty_range
+            diffs = infer_quest_difficulties(qid, quest_type, max_difficulty=max_difficulty)
+            matched = tuple(d for d in diffs if min_d <= d <= max_d)
+            if not matched:
+                continue
+            quest_difficulty = matched[0] if len(matched) == 1 else 0
+        else:
+            quest_difficulty = infer_quest_difficulty(qid, quest_type, max_difficulty=max_difficulty) if max_difficulty > 5 else 0
         names = sorted(e.name for e in valid)
         composition = sorted((e.unit_id, e.name) for e in valid)
         signature = hashlib.sha256(
@@ -340,12 +427,7 @@ def _read_quests(
             bucket = "normal"
         elif quest_type == 2:
             ex_index[f"{area}:{'|'.join(names)}"].append(qid)
-            if any("黄蜂女王" in name or "美空" in name for name in names):
-                bucket = "special_dual_ex"
-            elif any("·遗物" in name for name in names):
-                bucket = "robot_ex"
-            else:
-                bucket = "other_ex"
+            bucket = _classify_ex_bucket(valid, names)
         elif quest_type == 3:
             bucket = "boss_other"
             boss_levels[qid] = max(e.level for e in valid)
@@ -359,13 +441,14 @@ def _read_quests(
             quest_id=qid, wave_group_id=wave_id, quest_type=quest_type, area=area,
             limit_time=_number(row, "limit_time"), reward_id=_number(row, "reward_id"),
             enemy_ids=ids, wave_total_hp=sum(e.hp for e in valid), canonical_wave_sig=signature,
-            bucket=bucket, quest_name=str(name or ""),
+            bucket=bucket, quest_name=str(name or ""), difficulty=quest_difficulty,
         )
 
     top_boss_area = max(area_max_level, default=0)
+    all_high_tier_bosses = difficulty_range is not None and difficulty_range[0] >= 5
     for qid, level in boss_levels.items():
         quest = quests[qid]
-        if level == area_max_level[quest.area]:
+        if all_high_tier_bosses or level == area_max_level[quest.area]:
             quest.is_difficulty5_boss = True
             floor = 5 if quest.area == top_boss_area and quest.area != 3 else quest.area
             quest.bucket = f"boss_{floor}f_d5"
@@ -379,47 +462,108 @@ def _matched_number(pattern: str, text: str) -> float:
 
 def _read_relics(db: sqlite3.Connection, *, schema_version: int = 1) -> dict[int, RelicEntry]:
     effect_groups: dict[int, list[int]] = {}
-    relic_effects: dict[int, Row] = {}
-    skills: dict[int, Row] = {}
-    actions: dict[int, Row] = {}
-    if schema_version >= 2:
-        for row in _rows(db, "labyrinth_relic_effect_group"):
-            gid = _number(row, "effect_group_id")
-            effect_groups[gid] = [eid for s in range(1, 6) if (eid := _number(row, f"effect_id_{s}")) > 0]
-        relic_effects = _index(_rows(db, "labyrinth_relic_effect"), "effect_id")
-        skills = _index(_rows(db, "skill_data"), "skill_id")
-        actions = _index(_rows(db, "skill_action"), "action_id") | _index(_rows(db, "labyrinth_skill_action_replace"), "action_id")
+    for row in _rows(db, "labyrinth_relic_effect_group"):
+        gid = _number(row, "effect_group_id")
+        effect_groups[gid] = [eid for s in range(1, 6) if (eid := _number(row, f"effect_id_{s}")) > 0]
+    relic_effects = _index(_rows(db, "labyrinth_relic_effect"), "effect_id")
+    skills = _index(_rows(db, "skill_data"), "skill_id")
+    actions = (
+        _index(_rows(db, "skill_action"), "action_id")
+        | _index(_rows(db, "labyrinth_skill_action_replace"), "action_id")
+    )
+    has_effect_table = bool(relic_effects)
 
     relics: dict[int, RelicEntry] = {}
     for row in _rows(db, "labyrinth_relic", required=True):
         rid = int(row["relic_id"])
         effect = str(row.get("effect_description") or row.get("description") or "")
         description = effect + "\n" + str(row.get("description") or "")
-        amp = {30001: 1.0, 40002: 0.5}.get(rid)
-        discount = _matched_number(r"商店的贩卖价格\s*[－-]\s*(\d+(?:\.\d+)?)\s*[%％]", description)
+        egid = _number(row, "effect_group_id")
+        effs = [relic_effects[eid] for eid in effect_groups.get(egid, ()) if eid in relic_effects]
+
+        if has_effect_table:
+            gold_scaling = False
+            owned_unit_scaling = False
+            front_pdef_to_atk_mult = 0.0
+            front_mdef_to_atk_mult = 0.0
+            element_bonus_amp = 0.0
+            is_revive = False
+            discount_pct = 0.0
+            for ef in effs:
+                et = _number(ef, "effect_type")
+                v1 = _number(ef, "effect_value_1")
+                v2 = float(_number(ef, "effect_value_2"))
+                v3 = _number(ef, "effect_value_3")
+                if et == 14:
+                    if v3 == 30:
+                        gold_scaling = True
+                    elif v3 == 1:
+                        owned_unit_scaling = True
+                    if v1 == 104:
+                        element_bonus_amp += v2 / 10000.0
+                elif et == 12:
+                    is_revive = True
+                elif et == 8:
+                    discount_pct += float(v1)
+                elif et == 1:
+                    sk = skills.get(v1, {})
+                    for aid in _skill_action_ids(sk):
+                        act = actions.get(aid)
+                        if not act:
+                            continue
+                        ak = _number(act, "action_type")
+                        av1 = int(float(act.get("action_value_1") or 0))
+                        if ak == 127 and av1 == 1:
+                            owned_unit_scaling = True
+                        elif ak == 26 and av1 == 9:
+                            front_pdef_to_atk_mult = max(front_pdef_to_atk_mult, v2 / 1000.0)
+                        elif ak == 26 and av1 == 10:
+                            front_mdef_to_atk_mult = max(front_mdef_to_atk_mult, v2 / 1000.0)
+            is_shop_discount = discount_pct > 0.0
+            shop_discount_rate = discount_pct / 100.0
+        else:
+            amp = {30001: 1.0, 40002: 0.5}.get(rid)
+            discount = _matched_number(r"商店的[贩販][卖賣][价價]格\s*[－-]\s*(\d+(?:\.\d+)?)\s*[%％]", description)
+            gold_scaling = (
+                "阿尔法金币持有数" in description
+                or "始源盧幣持有數" in description
+                or (
+                    any(word in description for word in ("金币", "金幣", "盧幣", "卢币"))
+                    and ("持有" in description or "×" in description)
+                )
+            )
+            owned_unit_scaling = any(
+                word in description for word in ("加入角色数", "加入角色數", "加入角色人數", "角色加入數量")
+            )
+            front_pdef_to_atk_mult = _matched_number(
+                r"(?:前排|前方)[^\n×]*?物(?:理)?防(?:[御禦]力)?\s*×\s*(\d+(?:\.\d+)?)", description
+            )
+            front_mdef_to_atk_mult = _matched_number(
+                r"(?:前排|前方)[^\n×]*?魔(?:法)?防(?:[御禦]力)?\s*×\s*(\d+(?:\.\d+)?)", description
+            )
+            element_bonus_amp = amp if amp is not None else (
+                _matched_number(r"(?:属性加成|屬性獎勵)\s*[＋+]\s*(\d+(?:\.\d+)?)\s*[%％]", description) / 100
+            )
+            is_revive = rid == 50002 or "免除一次战斗败北" in description or "免去一次戰鬥的敗北" in description
+            is_shop_discount = rid == 40003 or discount > 0
+            shop_discount_rate = (discount or (10 if rid == 40003 else 0)) / 100
+
         entry = RelicEntry(
             relic_id=rid, name=str(row.get("name") or ""), effect_description=effect,
             **{col: _number(row, col) for col in ("rarity", "relic_mark_id", "relic_mark_count", "price")},
-            gold_scaling=("阿尔法金币持有数" in description
-                          or ("金币" in description and ("持有" in description or "×" in description))),
-            owned_unit_scaling="加入角色数" in description,
-            front_pdef_to_atk_mult=_matched_number(r"前排[^\n×]*?物(?:理)?防(?:御力)?\s*×\s*(\d+)", description),
-            front_mdef_to_atk_mult=_matched_number(r"前排[^\n×]*?魔(?:法)?防(?:御力)?\s*×\s*(\d+)", description),
-            element_bonus_amp=amp if amp is not None else (
-                _matched_number(r"属性加成\s*[＋+]\s*(\d+(?:\.\d+)?)\s*[%％]", description) / 100
-            ),
-            is_revive=rid == 50002 or "免除一次战斗败北" in description,
-            is_shop_discount=rid == 40003 or discount > 0,
-            shop_discount_rate=(discount or (10 if rid == 40003 else 0)) / 100,
+            gold_scaling=gold_scaling,
+            owned_unit_scaling=owned_unit_scaling,
+            front_pdef_to_atk_mult=front_pdef_to_atk_mult,
+            front_mdef_to_atk_mult=front_mdef_to_atk_mult,
+            element_bonus_amp=element_bonus_amp,
+            is_revive=is_revive,
+            is_shop_discount=is_shop_discount,
+            shop_discount_rate=shop_discount_rate,
         )
         if schema_version >= 2:
             eff_hp_def = eff_atk_dmg = eff_crit = eff_tp = eff_speed = 0.0
             eff_shred = eff_dot_cc = eff_heal = eff_barrier = eff_buff_amp = 0.0
-            egid = _number(row, "effect_group_id")
-            for eid in effect_groups.get(egid, ()):
-                ef = relic_effects.get(eid)
-                if not ef:
-                    continue
+            for ef in effs:
                 et = _number(ef, "effect_type")
                 v1 = _number(ef, "effect_value_1")
                 v2 = float(_number(ef, "effect_value_2"))
@@ -449,8 +593,7 @@ def _read_relics(db: sqlite3.Connection, *, schema_version: int = 1) -> dict[int
                     scale = max(0.5, min(3.0, v2 / 5000.0)) if v2 > 0 else 1.0
                     if v1 == 2999101:
                         eff_speed += max(0.5, v2 / 1000.0)
-                    for slot in range(1, 11):
-                        aid = _number(sk, f"action_{slot}")
+                    for aid in _skill_action_ids(sk):
                         act = actions.get(aid)
                         if not act:
                             continue
@@ -578,8 +721,47 @@ def _db_version(path: Path, digest: str, user_version: int) -> str:
     return str(user_version) if user_version else ""
 
 
+def _parse_difficulty_range(raw: str) -> tuple[int, int]:
+    match = re.fullmatch(r"\s*(\d+)\s*(?:(?:-|\.\.)\s*(\d+))?\s*", raw)
+    if not match:
+        raise ValueError(f"invalid --difficulty-range {raw!r}; expected 'MIN-MAX' (e.g. '7-10')")
+    low = int(match[1])
+    high = int(match[2]) if match[2] is not None else low
+    if low < 1 or high < low:
+        raise ValueError(f"invalid difficulty range ({low}, {high})")
+    return low, high
+
+
+def _resolve_difficulty_range(
+    difficulty_range: tuple[int, int] | None,
+    min_difficulty: int | None,
+    max_difficulty: int | None,
+    db_max_difficulty: int,
+) -> tuple[int, int] | None:
+    if difficulty_range is not None and (min_difficulty is not None or max_difficulty is not None):
+        raise ValueError("specify either difficulty_range or min_difficulty/max_difficulty, not both")
+    if difficulty_range is not None:
+        low, high = int(difficulty_range[0]), int(difficulty_range[1])
+    elif min_difficulty is not None or max_difficulty is not None:
+        low = 1 if min_difficulty is None else int(min_difficulty)
+        high = db_max_difficulty if max_difficulty is None else int(max_difficulty)
+    else:
+        return None
+    if low < 1 or high < low or high > db_max_difficulty:
+        raise ValueError(
+            f"difficulty_range ({low}, {high}) must satisfy 1 <= min <= max <= {db_max_difficulty}"
+        )
+    return low, high
+
+
 def build_catalog(
-    db_path: str | Path, *, schema_version: int = 1, db_version: str | None = None
+    db_path: str | Path,
+    *,
+    schema_version: int = 1,
+    db_version: str | None = None,
+    difficulty_range: tuple[int, int] | None = None,
+    min_difficulty: int | None = None,
+    max_difficulty: int | None = None,
 ) -> FeatureCatalog:
     if schema_version not in (1, 2):
         raise ValueError("schema_version must be 1 or 2")
@@ -588,13 +770,37 @@ def build_catalog(
         db.row_factory = sqlite3.Row
         db.execute("BEGIN")
         user_version = db.execute("PRAGMA user_version").fetchone()[0]
+        score = _read_scores(db)
+        db_max_difficulty = max(score.score_rates, default=5)
+        resolved_range = _resolve_difficulty_range(
+            difficulty_range, min_difficulty, max_difficulty, db_max_difficulty
+        )
         units = _read_units(db, schema_version=schema_version)
         enemies = _read_enemies(db)
-        environment = {
-            eid for row in _rows(db, "labyrinth_difficulty_enemy_data") for slot in ENEMY_SLOTS
+        diff_env_rows = _rows(db, "labyrinth_difficulty_enemy_data")
+        all_environment = {
+            eid for row in diff_env_rows for slot in ENEMY_SLOTS
             if (eid := _number(row, slot)) != 0
         }
-        quests, ex_index = _read_quests(db, enemies, environment)
+        quests, ex_index = _read_quests(
+            db, enemies, all_environment,
+            max_difficulty=db_max_difficulty, difficulty_range=resolved_range,
+        )
+        if resolved_range is not None:
+            if not quests:
+                raise ValueError(f"no quests match difficulty_range={resolved_range}")
+            low_d, high_d = resolved_range
+            environment = {
+                eid for row in diff_env_rows
+                if low_d <= _number(row, "difficulty") <= high_d
+                for slot in ENEMY_SLOTS
+                if (eid := _number(row, slot)) != 0
+            }
+            referenced = {eid for q in quests.values() for eid in q.enemy_ids if eid in enemies}
+            kept_enemies = referenced | (environment & enemies.keys())
+            enemies = {eid: enemies[eid] for eid in sorted(kept_enemies)}
+        else:
+            environment = all_environment
         _normalize_enemies(enemies, environment, schema_version=schema_version)
         relics = _read_relics(db, schema_version=schema_version)
         guilds = {
@@ -602,7 +808,6 @@ def build_catalog(
                             _number(row, "guild_master_id"), _number(row, "add_relic_id"))
             for gid, row in _index(_rows(db, "labyrinth_enter_guild"), "guild_id").items()
         }
-        score = _read_scores(db)
         nodes = sorted({int(row["node_id"]) for row in _rows(db, "labyrinth_enhance_node")})
         events = _read_event_choices(db)
         training = _read_training(db)
@@ -613,7 +818,7 @@ def build_catalog(
     catalog = FeatureCatalog(
         schema_version=schema_version, db_version=resolved_ver, db_sha256=digest,
         catalog_sha256="", max_area=max((q.area for q in quests.values()), default=0),
-        max_difficulty=max(score.score_rates, default=5), units=units, enemies=enemies, quests=quests,
+        max_difficulty=db_max_difficulty, units=units, enemies=enemies, quests=quests,
         relics=relics, guilds=guilds, score_settings=score, enhance_node_ids=nodes,
         environment_enemy_ids=sorted(environment), ex_disambiguation_index=ex_index,
         event_choices=events, max_account_training=training,
@@ -631,17 +836,34 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--schema-version", type=int, default=1, choices=(1, 2))
     parser.add_argument("--db-version", type=str, default=None)
+    parser.add_argument("--difficulty-range", type=str, default=None,
+                        help="Optional inclusive quest/enemy difficulty filter, e.g. '7-10'")
+    parser.add_argument("--min-difficulty", type=int, default=None,
+                        help="Optional lower bound for difficulty filtering (inclusive)")
+    parser.add_argument("--max-difficulty", type=int, default=None,
+                        help="Optional upper bound for difficulty filtering (inclusive)")
     args = parser.parse_args(argv)
-    catalog = build_catalog(args.db, schema_version=args.schema_version, db_version=args.db_version)
+    diff_range = _parse_difficulty_range(args.difficulty_range) if args.difficulty_range else None
+    catalog = build_catalog(
+        args.db, schema_version=args.schema_version, db_version=args.db_version,
+        difficulty_range=diff_range, min_difficulty=args.min_difficulty, max_difficulty=args.max_difficulty,
+    )
     catalog.save(args.out)
-    print(json.dumps({
+    summary = {
         "out": str(args.out), "schema_version": catalog.schema_version, "db_version": catalog.db_version,
         "catalog_sha256": catalog.catalog_sha256,
+        "max_area": catalog.max_area, "max_difficulty": catalog.max_difficulty,
         "units": len(catalog.units), "unit_feat_dim": len(catalog.unit_feat_names),
         "enemies": len(catalog.enemies), "enemy_feat_dim": len(catalog.enemy_feat_names),
+        "environment_enemies": len(catalog.environment_enemy_ids),
         "quests": len(catalog.quests),
         "relics": len(catalog.relics), "relic_feat_dim": len(catalog.relic_feat_names),
-    }, ensure_ascii=False))
+    }
+    if diff_range is not None or args.min_difficulty is not None or args.max_difficulty is not None:
+        resolved_low = (1 if args.min_difficulty is None else args.min_difficulty) if diff_range is None else diff_range[0]
+        resolved_high = (catalog.max_difficulty if args.max_difficulty is None else args.max_difficulty) if diff_range is None else diff_range[1]
+        summary["difficulty_range"] = [resolved_low, resolved_high]
+    print(json.dumps(summary, ensure_ascii=False))
     return 0
 
 

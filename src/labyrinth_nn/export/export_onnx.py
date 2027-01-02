@@ -6,6 +6,7 @@ import copy
 import hashlib
 import inspect
 import json
+import re
 import tempfile
 from collections import defaultdict
 from dataclasses import replace
@@ -24,6 +25,18 @@ from labyrinth_nn.models.critic import CriticConfig, TowerAOnnxWrapper, TowerBOn
 CASES = ("empty_relics", "underfull_team", "tied_search_area_width", "gold_unknown", "robot_ex", "boss_5f_d5")
 V3_EXTRA_CASES = ("unknown_normal",)
 TOLERANCE = 1e-4
+TW_FORBIDDEN_CN_TOKEN = re.compile(r"(^|[._-])cn([._-]|$)")
+
+
+def _validate_bundle_id(db_version: str, bundle_id: str | None) -> str | None:
+    if bundle_id is None:
+        return None
+    cleaned = bundle_id.strip()
+    if not cleaned:
+        return None
+    if db_version.lower().startswith("tw") and TW_FORBIDDEN_CN_TOKEN.search(cleaned.lower()):
+        raise ValueError(f"TW bundle_id must not contain standalone 'cn' token: {cleaned!r}")
+    return cleaned
 
 
 def _golden_cases(catalog, config):
@@ -36,6 +49,10 @@ def _golden_cases(catalog, config):
         by_width[catalog.units[uid].search_area_width].append(uid)
     tied = next((group[:2] for group in by_width.values() if len(group) >= 2), None)
     quests = sorted(catalog.quests.values(), key=lambda q: q.quest_id)
+    max_diff_limit_time = min(
+        (q.limit_time for q in quests if q.difficulty == catalog.max_difficulty and q.limit_time > 0),
+        default=90,
+    )
     case_names = CASES + (V3_EXTRA_CASES if config.is_v3() else ())
     results = []
     for name in case_names:
@@ -57,20 +74,30 @@ def _golden_cases(catalog, config):
                 fixture_catalog = replace(catalog, units={**catalog.units, second.unit_id: changed})
                 overrides["unit_search_area_width"] = {str(second.unit_id): first.search_area_width}
         if name == "unknown_normal":
-            quest = QuestEntry(0, 0, 1, 4, 90, 0, [], 0, "unknown_normal", "unknown_normal")
+            quest = QuestEntry(0, 0, 1, 4, max_diff_limit_time, 0, [], 0, "unknown_normal", "unknown_normal",
+                               difficulty=catalog.max_difficulty)
             bucket = "unknown_normal"
+            sample_difficulty = catalog.max_difficulty
         else:
             bucket = name if name in ("robot_ex", "boss_5f_d5") else "normal"
-            quest = next((q for q in quests if q.bucket == bucket), None)
+            matches = [q for q in quests if q.bucket == bucket]
+            if matches:
+                quest = max(matches, key=lambda q: (q.difficulty, q.quest_id)) if name == "boss_5f_d5" else matches[0]
+            else:
+                quest = None
             if quest is None:
                 # An unseen quest uses vocabulary index zero just as it would in production.
                 qid = min([0, *catalog.quests]) - 1
                 enemy_ids = [eid for eid in catalog.sorted_enemy_ids()
                              if bucket != "boss_5f_d5" or catalog.enemies[eid].is_boss_unit][:5]
-                quest = QuestEntry(qid, 0, 0, 5 if bucket == "boss_5f_d5" else 1, 90, 0, enemy_ids, 0,
-                                   f"golden-{bucket}", bucket)
+                quest = QuestEntry(qid, 0, 0, 5 if bucket == "boss_5f_d5" else 1, max_diff_limit_time, 0,
+                                   enemy_ids, 0, f"golden-{bucket}", bucket)
                 fixture_catalog = replace(fixture_catalog, quests={**fixture_catalog.quests, qid: quest})
                 overrides["synthetic_quest"] = {"quest_id": qid, "enemy_ids": enemy_ids, "bucket": bucket}
+            if quest.difficulty > 0:
+                sample_difficulty = quest.difficulty
+            else:
+                sample_difficulty = catalog.max_difficulty if name == "boss_5f_d5" else 1
         relics = [] if name == "empty_relics" else catalog.sorted_relic_ids()[:config.relic_max_len]
         owned = list(dict.fromkeys(team + ids))[:config.roster_max_len]
         roles = [sum(catalog.units[u].role_id == role for u in owned) for role in range(1, 9)]
@@ -78,8 +105,8 @@ def _golden_cases(catalog, config):
         sample = BattleSample(
             sample_id=name, round_id="onnx_golden", source="sim", db_version=catalog.db_version,
             quest_id=quest.quest_id, canonical_wave_sig=quest.canonical_wave_sig, bucket=bucket,
-            area=5 if name == "boss_5f_d5" else quest.area,
-            difficulty=5 if name in ("boss_5f_d5", "unknown_normal") else 1,
+            area=quest.area if quest.area > 0 else (5 if name == "boss_5f_d5" else 1),
+            difficulty=sample_difficulty,
             guild_id=0, team_unit_ids=team, owned_unit_ids=owned, owned_unit_count=len(owned),
             owned_role_counts=roles, owned_talent_counts=talents, relic_ids=relics,
             mark_stacks=catalog.mark_stacks_for_relics(relics), alpha_rupee=None if name == "gold_unknown" else 6400,
@@ -141,9 +168,10 @@ def _compare(label, expected, actual):
 
 @torch.no_grad()
 def export_onnx(model: TwoTowerBattleCritic | str | Path, catalog: FeatureCatalog | str | Path,
-                out_dir: str | Path) -> dict:
+                out_dir: str | Path, *, bundle_id: str | None = None) -> dict:
     if not isinstance(catalog, FeatureCatalog):
         catalog = FeatureCatalog.load(catalog)
+    resolved_bundle_id = _validate_bundle_id(catalog.db_version, bundle_id)
     catalog_hash = catalog.catalog_sha256 or catalog.compute_sha256()
     bucket_calibration = None
     if isinstance(model, (str, Path)):
@@ -220,6 +248,10 @@ def export_onnx(model: TwoTowerBattleCritic | str | Path, catalog: FeatureCatalo
                     "catalog_sha256": catalog_hash, "opset_version": 17, "files": files,
                     "dimensions": dimensions, "outcome_names": list(OUTCOME_NAMES),
                     "config": config, "validation": validation}
+        if catalog.db_version:
+            manifest["db_version"] = catalog.db_version
+        if resolved_bundle_id is not None:
+            manifest["bundle_id"] = resolved_bundle_id
         for key, wrapper, session in (("tower_a", a, a_session), ("tower_b", b, b_session)):
             filename = f"{key}.onnx"
             manifest[key] = {"file": filename, "sha256": files[filename],
@@ -243,8 +275,10 @@ def main(argv=None):
     parser.add_argument("--checkpoint", required=True, type=Path)
     parser.add_argument("--catalog", required=True, type=Path)
     parser.add_argument("--out-dir", required=True, type=Path)
+    parser.add_argument("--bundle-id", type=str, default=None,
+                        help="Optional bundle identifier written into manifest.json")
     args = parser.parse_args(argv)
-    manifest = export_onnx(args.checkpoint, args.catalog, args.out_dir)
+    manifest = export_onnx(args.checkpoint, args.catalog, args.out_dir, bundle_id=args.bundle_id)
     print(f"{args.out_dir / 'manifest.json'}  max_abs_diff={manifest['validation']['max_abs_diff']:.9g}")
 
 

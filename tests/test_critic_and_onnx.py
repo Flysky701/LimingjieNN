@@ -13,7 +13,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from labyrinth_nn.catalog.schema import (
-    ENEMY_STATIC_FEAT_NAMES, GLOBAL_FEAT_NAMES, TEAM_SYNERGY_FEAT_NAMES, UNIT_STATIC_FEAT_NAMES,
+    ENEMY_STATIC_FEAT_NAMES, ENEMY_STATIC_FEAT_NAMES_V2, GLOBAL_FEAT_NAMES, RELIC_STATIC_FEAT_NAMES_V2,
+    TEAM_SYNERGY_FEAT_NAMES, UNIT_STATIC_FEAT_NAMES, UNIT_STATIC_FEAT_NAMES_V2,
     EnemyEntry, FeatureCatalog, QuestEntry, RelicEntry, ScoreSettings, UnitEntry,
 )
 from labyrinth_nn.data.dataset import (
@@ -791,6 +792,100 @@ class TorchTests(unittest.TestCase):
                     self.assertEqual(cases["robot_ex"]["sample"]["bucket"], "robot_ex")
                     boss = cases["boss_5f_d5"]["sample"]
                     self.assertEqual((boss["bucket"], boss["area"], boss["difficulty"]), ("boss_5f_d5", 5, 5))
+
+    def test_max_difficulties_16_distinguishes_d9_and_d10_and_preserves_legacy_10(self):
+        tw_cat = replace(self.catalog, db_version="tw_620030", max_difficulty=10)
+        cfg_default = CriticConfig.from_dict({"d_model": 16, "n_heads": 4, "dropout": 0.0}, tw_cat)
+        self.assertEqual(cfg_default.max_difficulties, 16)
+        cfg_future = CriticConfig.from_dict({"d_model": 16, "n_heads": 4}, replace(tw_cat, max_difficulty=20))
+        self.assertEqual(cfg_future.max_difficulties, 21)
+        cfg_legacy = CriticConfig.from_dict({"d_model": 16, "n_heads": 4, "max_difficulties": 10}, self.catalog)
+        self.assertEqual(cfg_legacy.max_difficulties, 10)
+
+        model = TwoTowerBattleCritic(cfg_default).eval()
+        with torch.no_grad():
+            model.tower_a.diff_emb.weight.zero_()
+            model.tower_a.diff_emb.weight[9].fill_(1.0)
+            model.tower_a.diff_emb.weight[10].fill_(-2.5)
+        maps = build_vocab_maps(tw_cat)
+        b9 = collate_battle_batch([featurize_sample(tw_cat, battle(difficulty=9), **maps,
+                                                    roster_max_len=16, relic_max_len=8)])
+        b10 = collate_battle_batch([featurize_sample(tw_cat, battle(difficulty=10), **maps,
+                                                     roster_max_len=16, relic_max_len=8)])
+        # Isolate diff_emb by zeroing global_feats difference on difficulty_norm.
+        b9["global_feats"] = torch.zeros_like(b9["global_feats"])
+        b10["global_feats"] = torch.zeros_like(b10["global_feats"])
+        with torch.no_grad():
+            o9, o10 = model(b9), model(b10)
+        self.assertGreater((o9["context_summary"] - o10["context_summary"]).abs().max().item(), 1e-3)
+
+    @unittest.skipUnless(HAS_TORCH and HAS_ONNX_AND_ORT, "requires PyTorch, NumPy, ONNX and ONNX Runtime")
+    def test_tw_d7_d10_onnx_v3_export_manifest_and_golden_cases(self):
+        from labyrinth_nn.export.export_onnx import export_onnx
+
+        base = tiny_catalog()
+        units = {
+            uid: replace(u, static_feats=[0.1] * len(UNIT_STATIC_FEAT_NAMES_V2))
+            for uid, u in base.units.items()
+        }
+        enemies = {
+            eid: replace(e, static_feats=[0.2] * len(ENEMY_STATIC_FEAT_NAMES_V2))
+            for eid, e in base.enemies.items()
+        }
+        relics = {
+            rid: replace(r, static_feats=[0.3] * len(RELIC_STATIC_FEAT_NAMES_V2))
+            for rid, r in base.relics.items()
+        }
+        quests = {
+            770113702: QuestEntry(770113702, 770113701, 1, 1, 90, 0, [201, 203], 60000, "w-norm", "normal", difficulty=7),
+            770122303: QuestEntry(770122303, 770122301, 2, 1, 90, 0, [203], 30000, "w-rob", "robot_ex", difficulty=8),
+            770532601: QuestEntry(770532601, 770532601, 3, 5, 90, 0, [202], 30000, "w-b7", "boss_5f_d5", True, difficulty=7),
+            770534101: QuestEntry(770534101, 770534101, 3, 5, 85, 0, [202], 30000, "w-b10", "boss_5f_d5", True, difficulty=10),
+        }
+        tw_cat = FeatureCatalog(
+            2, "tw_620030", "", "", 5, 10, units, enemies, quests, relics, {},
+            ScoreSettings(score_rates={d: 100 + 20 * d for d in range(1, 11)}),
+            [], [], {},
+            unit_feat_names=list(UNIT_STATIC_FEAT_NAMES_V2),
+            enemy_feat_names=list(ENEMY_STATIC_FEAT_NAMES_V2),
+            relic_feat_names=list(RELIC_STATIC_FEAT_NAMES_V2),
+        )
+        tw_cat.finalize_hash()
+        cfg = CriticConfig.from_dict({
+            "ablation_mode": "tw_a96_b128", "d_model": 16, "n_heads": 4, "d_team": 16, "n_team_heads": 4,
+            "n_context_layers": 1, "n_team_layers": 1, "n_relic_queries": 2, "dropout": 0.0,
+            "roster_max_len": 16, "relic_max_len": 8,
+            "use_cross_rerank": True, "use_state_value_head": True,
+            "use_relic_static_feats": True, "use_v3_heads": True,
+        }, tw_cat)
+        self.assertEqual(cfg.max_difficulties, 16)
+        model = TwoTowerBattleCritic(cfg).eval()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cat_file = tw_cat.save(root / "feature_pack.json")
+            for bad_id in ("tw_from_cn_set", "cn_tw_v3", "tw-cn", "tw.cn.v3"):
+                with self.assertRaisesRegex(ValueError, "cn"):
+                    export_onnx(model, cat_file, root / "bad", bundle_id=bad_id)
+
+            out_dir = root / "tw_out"
+            manifest = export_onnx(model, cat_file, out_dir, bundle_id="tw_set_v3_a96_b128_s43")
+            self.assertEqual(manifest["format"], "limingjie_twotower_onnx_v3")
+            self.assertEqual(manifest["db_version"], "tw_620030")
+            self.assertEqual(manifest["bundle_id"], "tw_set_v3_a96_b128_s43")
+            self.assertEqual(manifest["dimensions"]["max_difficulties"], 16)
+            self.assertLess(manifest["validation"]["max_abs_diff"], 1e-4)
+
+            golden = json.loads((out_dir / "golden_io.json").read_text(encoding="utf-8"))
+            cases = {case["name"]: case for case in golden["cases"]}
+            for name in ("empty_relics", "underfull_team", "tied_search_area_width", "gold_unknown", "robot_ex", "boss_5f_d5"):
+                self.assertGreater(cases[name]["sample"]["quest_id"], 0, name)
+                self.assertNotIn("synthetic_quest", cases[name]["overrides"], name)
+            self.assertEqual(cases["normal" if "normal" in cases else "empty_relics"]["sample"]["difficulty"], 7)
+            self.assertEqual(cases["robot_ex"]["sample"]["difficulty"], 8)
+            self.assertEqual(cases["boss_5f_d5"]["sample"]["quest_id"], 770534101)
+            self.assertEqual(cases["boss_5f_d5"]["sample"]["difficulty"], 10)
+            self.assertEqual(cases["unknown_normal"]["sample"]["difficulty"], 10)
 
 
 if __name__ == "__main__":

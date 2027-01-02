@@ -23,7 +23,10 @@ from types import MappingProxyType
 from unittest.mock import patch
 from urllib.error import URLError
 
-from labyrinth_nn.catalog.build_catalog import build_catalog
+from labyrinth_nn.catalog.build_catalog import (
+    build_catalog, infer_quest_difficulties, infer_quest_difficulty, main as build_catalog_main,
+)
+from labyrinth_nn.catalog.compare_catalogs import _load as load_canonical_catalog
 from labyrinth_nn.catalog.schema import ENEMY_STATIC_FEAT_NAMES, UNIT_MECH_FLAG_NAMES, UNIT_STATIC_FEAT_NAMES
 from labyrinth_nn.data import probe_simulator, sampler
 from labyrinth_nn.data.dataset import split_samples
@@ -375,6 +378,227 @@ class CatalogTests(FixtureCase):
             "talent_skill_levels": {"1": 1000, "2": 1000}, "talent_skill_node_levels": {"11": 1, "12": 2},
             "role_mastery": {"10102": [4, 5]},
         })
+
+    def test_objective_relic_effects_ex_unit_ids_and_action_11_to_20(self):
+        path = self.root / "tw-objective.sqlite"
+        create_fixture(path)
+        with closing(sqlite3.connect(path)) as db, db:
+            db.executescript("""
+                ALTER TABLE skill_data ADD COLUMN action_15 INT DEFAULT 0;
+                ALTER TABLE skill_data ADD COLUMN action_20 INT DEFAULT 0;
+                INSERT INTO unit_skill_data VALUES (9, 60, 0, 0, 0);
+                INSERT INTO skill_data (skill_id, action_1, action_15, action_20) VALUES (60, 0, 107, 301);
+                INSERT INTO skill_action VALUES
+                    (301, 16, 1, '', 0, 0),
+                    (302, 26, 999, '', 0, 0),
+                    (303, 26, 999, '', 0, 0),
+                    (304, 127, 999, '', 0, 0);
+                ALTER TABLE skill_action ADD COLUMN target_assignment INT DEFAULT 0;
+                ALTER TABLE skill_action ADD COLUMN target_type INT DEFAULT 0;
+                ALTER TABLE skill_action ADD COLUMN action_value_1 REAL DEFAULT 0.0;
+                UPDATE skill_action SET target_assignment = 2, target_type = 1 WHERE action_id = 301;
+                UPDATE skill_action SET action_value_1 = 9.0 WHERE action_id = 302;
+                UPDATE skill_action SET action_value_1 = 10.0 WHERE action_id = 303;
+                UPDATE skill_action SET action_value_1 = 1.0 WHERE action_id = 304;
+                INSERT INTO skill_data (skill_id, action_1) VALUES
+                    (2999132, 302), (2999133, 303), (2999203, 304);
+
+                ALTER TABLE labyrinth_relic ADD COLUMN effect_group_id INT DEFAULT 0;
+                DELETE FROM labyrinth_relic WHERE relic_id IN (30001, 40002, 40003, 50001, 50002, 50003, 50009, 50010, 34001, 34002, 35001);
+                INSERT INTO labyrinth_relic (relic_id, name, rarity, relic_mark_id, relic_mark_count, price, effect_description, effect_group_id) VALUES
+                    (14002, '抗鐵板甲', 1, 4, 1, 100, '', 14002),
+                    (14003, '抗魔禮服', 1, 4, 1, 100, '', 14003),
+                    (30001, '元素', 3, 0, 0, 0, '', 30001),
+                    (40002, '星幽增幅', 3, 4, 1, 0, '', 40002),
+                    (40003, '誓約', 3, 1, 1, 0, '', 40003),
+                    (50001, '公主附魔', 3, 4, 1, 0, '', 50001),
+                    (50002, '破曉吐息', 3, 5, 1, 0, '', 50002),
+                    (50003, '咲戀崇高', 3, 3, 1, 0, '', 50003),
+                    (50009, '利維坦', 3, 3, 1, 0, '', 50009),
+                    (50010, '薔薇束帶', 3, 2, 1, 0, '', 50010);
+                CREATE TABLE labyrinth_relic_effect_group (
+                    effect_group_id INT, effect_id_1 INT, effect_id_2 INT, effect_id_3 INT, effect_id_4 INT, effect_id_5 INT
+                );
+                INSERT INTO labyrinth_relic_effect_group VALUES
+                    (14002, 1, 0, 0, 0, 0), (14003, 2, 0, 0, 0, 0), (30001, 3, 0, 0, 0, 0),
+                    (40002, 4, 0, 0, 0, 0), (40003, 5, 0, 0, 0, 0), (50001, 6, 0, 0, 0, 0),
+                    (50002, 7, 0, 0, 0, 0), (50003, 8, 0, 0, 0, 0), (50009, 9, 0, 0, 0, 0), (50010, 10, 0, 0, 0, 0);
+                CREATE TABLE labyrinth_relic_effect (
+                    effect_id INT, effect_type INT, effect_value_1 INT, effect_value_2 INT, effect_value_3 INT, effect_value_4 INT
+                );
+                INSERT INTO labyrinth_relic_effect VALUES
+                    (1, 1, 2999132, 5000, 0, 0),
+                    (2, 1, 2999133, 10000, 0, 0),
+                    (3, 14, 104, 10000, 0, 0),
+                    (4, 14, 104, 5000, 0, 0),
+                    (5, 8, 10, 0, 0, 0),
+                    (6, 14, 2, 400, 1, 25),
+                    (7, 12, 0, 0, 0, 0),
+                    (8, 14, 107, 1, 30, 10000),
+                    (9, 14, 100, 1, 30, 10000),
+                    (10, 1, 2999203, 50000, 0, 0);
+
+                INSERT INTO labyrinth_enemy_parameter VALUES
+                    (501, 322702, '胡蜂女王', 400, 500, 0, 2, 3, 30, 31, 0, 0, 0),
+                    (502, 261001, '守護‧遠古遺物', 400, 500, 0, 2, 3, 30, 31, 0, 0, 0),
+                    (503, 313711, '美空', 400, 500, 0, 2, 3, 30, 31, 0, 0, 0),
+                    (504, 265000, '治癒‧遠古遺物', 400, 500, 0, 2, 3, 30, 31, 0, 0, 0),
+                    (505, 263000, '戰鬥‧遠古遺物', 400, 500, 0, 2, 3, 30, 31, 0, 0, 0);
+                INSERT INTO labyrinth_wave_group_data VALUES
+                    (51, 501, 502, 0), (52, 503, 504, 0), (53, 505, 0, 0);
+                INSERT INTO labyrinth_quest_data VALUES
+                    (770422702, 51, 2, 90, 2), (770522805, 52, 2, 85, 2), (770122302, 53, 2, 90, 2);
+            """)
+
+        for sv in (1, 2):
+            cat = build_catalog(path, schema_version=sv, db_version="tw_test")
+            # Dynamic action_15 / action_20 scanning works on both schema versions.
+            self.assertTrue(cat.units[9].mech_flags["dispel"])
+            self.assertTrue(cat.units[9].mech_flags["tp_charge"])
+            if sv == 2:
+                self.assertTrue(cat.units[9].mech_flags["tp_battery_ally"])
+            # All 7 relic flags come strictly from labyrinth_relic_effect even with empty descriptions.
+            self.assertEqual({r.relic_id for r in cat.relics.values() if r.gold_scaling}, {50003, 50009})
+            self.assertEqual({r.relic_id for r in cat.relics.values() if r.owned_unit_scaling}, {50001, 50010})
+            self.assertEqual(cat.relics[14002].front_pdef_to_atk_mult, 5.0)
+            self.assertEqual(cat.relics[14003].front_mdef_to_atk_mult, 10.0)
+            self.assertEqual(cat.relics[30001].element_bonus_amp, 1.0)
+            self.assertEqual(cat.relics[40002].element_bonus_amp, 0.5)
+            self.assertTrue(cat.relics[50002].is_revive)
+            self.assertTrue(cat.relics[40003].is_shop_discount)
+            self.assertAlmostEqual(cat.relics[40003].shop_discount_rate, 0.1)
+            # EX classification uses objective enemy unit_id (special_dual_ex takes precedence over 261001/265000).
+            self.assertEqual(cat.quests[770422702].bucket, "special_dual_ex")
+            self.assertEqual(cat.quests[770522805].bucket, "special_dual_ex")
+            self.assertEqual(cat.quests[770122302].bucket, "robot_ex")
+
+        # Traditional Chinese fallback regexes work when labyrinth_relic_effect table is absent.
+        tc_path = self.root / "tw-text-fallback.sqlite"
+        shutil.copy2(path, tc_path)
+        with closing(sqlite3.connect(tc_path)) as db, db:
+            db.executescript("""
+                DROP TABLE labyrinth_relic_effect;
+                UPDATE labyrinth_relic SET effect_description = '提升物理/魔法攻擊力（前方角色的物理防禦力×15）' WHERE relic_id = 14002;
+                UPDATE labyrinth_relic SET effect_description = '提升物理/魔法攻擊力（前方角色的魔法防禦力×5）' WHERE relic_id = 14003;
+                UPDATE labyrinth_relic SET effect_description = '提升普通攻擊強化（始源盧幣持有數×0.01）' WHERE relic_id = 50003;
+                UPDATE labyrinth_relic SET effect_description = '攻擊力提升（加入角色人數×4％）' WHERE relic_id = 50001;
+                UPDATE labyrinth_relic SET effect_description = '持續傷害提升（角色加入數量×10％）' WHERE relic_id = 50010;
+                UPDATE labyrinth_relic SET effect_description = '商店的販售價格－10％' WHERE relic_id = 40003;
+                UPDATE labyrinth_enemy_parameter SET unit_id = 901 WHERE enemy_id = 501;
+                UPDATE labyrinth_enemy_parameter SET unit_id = 902 WHERE enemy_id = 502;
+                UPDATE labyrinth_enemy_parameter SET unit_id = 905 WHERE enemy_id = 505;
+            """)
+        tc = build_catalog(tc_path, schema_version=1, db_version="tw_fallback")
+        self.assertEqual(tc.relics[14002].front_pdef_to_atk_mult, 15.0)
+        self.assertEqual(tc.relics[14003].front_mdef_to_atk_mult, 5.0)
+        self.assertTrue(tc.relics[50003].gold_scaling)
+        self.assertTrue(tc.relics[50001].owned_unit_scaling and tc.relics[50010].owned_unit_scaling)
+        self.assertEqual(tc.quests[770422702].bucket, "special_dual_ex")
+        self.assertEqual(tc.quests[770122302].bucket, "robot_ex")
+
+    def test_difficulty_range_filtering_normalization_and_cli(self):
+        # Verify infer_quest_difficulties across D1-D10 boundaries (including area 1..3 vs 4..5 EX and D1/D2 boss).
+        self.assertEqual(infer_quest_difficulties(770110101, 1, 10), (1, 2, 3, 4, 5))
+        self.assertEqual(infer_quest_difficulties(770410101, 1, 10), (2, 3, 4, 5))
+        self.assertEqual(infer_quest_difficulty(770113702, 1, 10), 7)
+        self.assertEqual(infer_quest_difficulty(770517205, 1, 10), 10)
+        self.assertEqual(infer_quest_difficulty(770421301, 2, 10), 5)
+        self.assertEqual(infer_quest_difficulty(770121301, 2, 10), 6)
+        self.assertEqual(infer_quest_difficulty(770422702, 2, 10), 7)
+        self.assertEqual(infer_quest_difficulty(770522805, 2, 10), 10)
+        self.assertEqual(infer_quest_difficulty(770330101, 3, 10), 1)
+        self.assertEqual(infer_quest_difficulty(770330102, 3, 10), 2)
+        self.assertEqual(infer_quest_difficulty(770530101, 3, 10), 2)
+        self.assertEqual(infer_quest_difficulty(770332601, 3, 10), 7)
+        self.assertEqual(infer_quest_difficulty(770534501, 3, 10), 10)
+
+        path = self.root / "tw-d7-d10.sqlite"
+        create_fixture(path)
+        with closing(sqlite3.connect(path)) as db, db:
+            db.executescript("""
+                DELETE FROM labyrinth_difficulty_data;
+                INSERT INTO labyrinth_difficulty_data VALUES
+                    (1,100),(2,120),(3,140),(4,170),(5,200),(6,220),(7,240),(8,260),(9,280),(10,300);
+                DELETE FROM labyrinth_difficulty_enemy_data;
+                INSERT INTO labyrinth_difficulty_enemy_data VALUES
+                    (5, 770900501), (6, 770900601), (7, 770900701), (8, 770900801), (9, 770900901), (10, 770901001);
+                INSERT INTO labyrinth_enemy_parameter VALUES
+                    (770900601, 299800, '環境6', 1000, 99999999, 0, 999, 400, 500, 300, 0, 0, 0),
+                    (770900701, 299800, '環境7', 1000, 99999999, 0, 999, 400, 500, 300, 0, 0, 0),
+                    (770900801, 299800, '環境8', 1000, 99999999, 0, 999, 400, 500, 300, 0, 0, 0),
+                    (770900901, 299800, '環境9', 1000, 99999999, 0, 999, 400, 500, 300, 0, 0, 0),
+                    (770901001, 299800, '環境10', 1000, 99999999, 0, 999, 400, 500, 300, 0, 0, 0),
+                    (600, 401, '极端防D1敌', 100, 500, 0, 10, 10, 99999, 99999, 0, 0, 0),
+                    (701, 402, 'D7普通', 410, 10000, 0, 500, 100, 300, 200, 0, 0, 0),
+                    (702, 263000, '戰鬥‧遠古遺物', 420, 20000, 0, 600, 100, 500, 400, 0, 0, 0),
+                    (703, 322702, '胡蜂女王', 450, 30000, 0, 700, 200, 700, 600, 0, 0, 0),
+                    (704, 301206, '3F首領D7', 440, 40000, 0, 800, 200, 900, 800, 0, 0, 0),
+                    (705, 302501, '5F首領D7', 590, 50000, 0, 900, 300, 1100, 1000, 0, 0, 0),
+                    (706, 301206, '3F首領D10', 500, 60000, 0, 1000, 400, 1300, 1200, 0, 0, 0),
+                    (707, 302501, '5F首領D10', 650, 80000, 0, 1200, 500, 1500, 1400, 0, 0, 0);
+                INSERT INTO labyrinth_wave_group_data VALUES
+                    (60, 600, 0, 0), (70, 701, 0, 0), (71, 702, 0, 0), (72, 703, 0, 0),
+                    (73, 704, 0, 0), (74, 705, 0, 0), (75, 706, 0, 0), (76, 707, 0, 0);
+                INSERT INTO labyrinth_quest_data VALUES
+                    (770113701, 60, 1, 90, 1),
+                    (770113702, 70, 1, 90, 1),
+                    (770122302, 71, 2, 90, 2),
+                    (770422705, 72, 2, 85, 2),
+                    (770332601, 73, 3, 90, 3),
+                    (770532601, 74, 3, 90, 3),
+                    (770334101, 75, 3, 85, 3),
+                    (770534101, 76, 3, 85, 3);
+            """)
+
+        cat = build_catalog(path, schema_version=2, db_version="tw_620030", difficulty_range=(7, 10))
+        self.assertEqual(cat.max_difficulty, 10)
+        self.assertEqual(cat.max_area, 5)
+        self.assertEqual(set(cat.quests), {770113702, 770122302, 770422705, 770332601, 770532601, 770334101, 770534101})
+        self.assertNotIn(600, cat.enemies)
+        self.assertEqual(cat.environment_enemy_ids, [770900701, 770900801, 770900901, 770901001])
+        self.assertEqual(set(cat.enemies), {701, 702, 703, 704, 705, 706, 707, 770900701, 770900801, 770900901, 770901001})
+        # All D7-D10 3F/5F bosses map into boss_3f_d5 / boss_5f_d5 while keeping exact difficulty=7..10.
+        self.assertEqual(cat.quests[770332601].bucket, "boss_3f_d5")
+        self.assertEqual(cat.quests[770332601].difficulty, 7)
+        self.assertTrue(cat.quests[770332601].is_difficulty5_boss)
+        self.assertEqual(cat.quests[770532601].bucket, "boss_5f_d5")
+        self.assertEqual(cat.quests[770532601].difficulty, 7)
+        self.assertEqual(cat.quests[770334101].bucket, "boss_3f_d5")
+        self.assertEqual(cat.quests[770334101].difficulty, 10)
+        self.assertEqual(cat.quests[770534101].bucket, "boss_5f_d5")
+        self.assertEqual(cat.quests[770534101].difficulty, 10)
+        self.assertEqual(cat.quests[770534101].limit_time, 85)
+        self.assertEqual(cat.quests[770122302].bucket, "robot_ex")
+        self.assertEqual(cat.quests[770422705].bucket, "special_dual_ex")
+        # Enemy def_z is re-normalized over kept non-env enemies only (99999-DEF enemy excluded).
+        def_zs = [cat.enemies[eid].static_feats[4] for eid in range(701, 708)]
+        self.assertAlmostEqual(statistics.fmean(def_zs), 0.0, places=6)
+        self.assertAlmostEqual(statistics.pstdev(def_zs), 1.0, places=6)
+
+        # CLI --difficulty-range & --min-difficulty/--max-difficulty produce identical canonical feature packs.
+        out_range = self.root / "tw-range.json"
+        out_bounds = self.root / "tw-bounds.json"
+        with redirect_stdout(io.StringIO()) as stdout_a:
+            self.assertEqual(build_catalog_main([
+                "--db", str(path), "--out", str(out_range), "--schema-version", "2",
+                "--db-version", "tw_620030", "--difficulty-range", "7-10",
+            ]), 0)
+        with redirect_stdout(io.StringIO()) as stdout_b:
+            self.assertEqual(build_catalog_main([
+                "--db", str(path), "--out", str(out_bounds), "--schema-version", "2",
+                "--db-version", "tw_620030", "--min-difficulty", "7", "--max-difficulty", "10",
+            ]), 0)
+        self.assertEqual(json.loads(stdout_a.getvalue())["catalog_sha256"],
+                         json.loads(stdout_b.getvalue())["catalog_sha256"])
+        reloaded = load_canonical_catalog(out_range)
+        self.assertEqual(reloaded.quests[770534101].difficulty, 10)
+        # Legacy CN catalog without difficulty_range must omit "difficulty" key in to_dict().
+        cn_dict = self.catalog.to_dict()
+        self.assertTrue(all("difficulty" not in q for q in cn_dict["quests"].values()))
+        with self.assertRaises(ValueError):
+            build_catalog(path, difficulty_range=(7, 10), min_difficulty=7)
+        with self.assertRaises(ValueError):
+            build_catalog(path, difficulty_range=(11, 12))
 
 
 class RealCatalogTests(unittest.TestCase):
