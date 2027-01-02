@@ -33,6 +33,19 @@ TEAM_MODES = ("prior", "counter_stratified", "perturb", "random")
 OWNED_BOUNDARY = (24, 25, 26)
 GOLD_BOUNDARY = (9999, 10000, 10001)
 UNSUPPORTED_LINK = {errno.EXDEV, errno.EPERM, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOSYS}
+HIGH_RNG_ENEMY_UNIT_IDS = frozenset({310308, 322702})
+HIGH_RNG_ENEMY_UNIT_RANGES: tuple[tuple[int, int], ...] = ((261000, 266999), (313700, 313799))
+HIGH_RNG_BUCKETS = frozenset({"robot_ex", "special_dual_ex"})
+DEFAULT_HIGH_RNG_KEYWORDS: tuple[str, ...] = (
+    "反物质兽", "反逆獸", "狙击·遗物", "‧遠古遺物", "·遗物", "黄蜂女王", "胡蜂女王", "美空",
+)
+
+
+def is_high_rng_enemy_unit_id(unit_id: int, extra_unit_ids: Iterable[int] = ()) -> bool:
+    uid = int(unit_id)
+    if uid in HIGH_RNG_ENEMY_UNIT_IDS or uid in set(extra_unit_ids):
+        return True
+    return any(lo <= uid <= hi for lo, hi in HIGH_RNG_ENEMY_UNIT_RANGES)
 
 
 def _identity_hash(identity: tuple) -> str:
@@ -43,9 +56,9 @@ def quest_stratum(quest: QuestEntry) -> str | None:
     if quest.quest_type in {1, 2} and quest.bucket in QUEST_BUCKETS[:4]:
         return quest.bucket
     if quest.quest_type == 3 and quest.is_difficulty5_boss:
-        if quest.bucket == "boss_3f_d5":
-            return quest.bucket
-        if re.fullmatch(r"boss_\d+f_d5", quest.bucket):
+        if quest.bucket == "boss_3f_d5" or re.fullmatch(r"boss_3f_d\d+", quest.bucket):
+            return "boss_3f_d5"
+        if re.fullmatch(r"boss_\d+f_d\d+", quest.bucket):
             return "boss_5f_d5"
     return None
 
@@ -80,8 +93,11 @@ class HighScoreSampler:
         self.round_id = str(config.get("round_id", "round0_pilot"))
         self.seed = int(config.get("seed", 20261122))
         self.rng = random.Random(self.seed)
-        if int(config.get("difficulty", profile.get("difficulty", 5))) != 5 or catalog.max_difficulty < 5:
-            raise ValueError("high-score sampling requires difficulty 5")
+        self.difficulty = int(config.get("difficulty", profile.get("difficulty", 5)))
+        if not (1 <= self.difficulty <= catalog.max_difficulty):
+            raise ValueError(
+                f"sampling difficulty {self.difficulty} must be in 1..{catalog.max_difficulty}"
+            )
         if len(catalog.units) < 5:
             raise ValueError("sampling requires at least five catalog units")
         self.unit_ids = catalog.sorted_unit_ids()
@@ -99,12 +115,21 @@ class HighScoreSampler:
             qid: [catalog.enemies[eid] for eid in quest.enemy_ids if eid not in environment and eid in catalog.enemies]
             for qid, quest in catalog.quests.items()
         }
-        self.quests: dict[str, list[QuestEntry]] = defaultdict(list)
+        eligible_quests = []
         for qid in catalog.sorted_quest_ids():
             quest = catalog.quests[qid]
             bucket = quest_stratum(quest)
             if bucket and quest.wave_total_hp > 0 and quest.limit_time > 0 and self.quest_enemies[qid]:
-                self.quests[bucket].append(quest)
+                eligible_quests.append((bucket, quest))
+        # When quests carry explicit difficulty metadata, restrict to the requested difficulty.
+        diff_matched = [
+            (bucket, quest) for bucket, quest in eligible_quests
+            if int(getattr(quest, "difficulty", 0) or 0) == self.difficulty
+        ]
+        selected_quests = diff_matched if diff_matched else eligible_quests
+        self.quests: dict[str, list[QuestEntry]] = defaultdict(list)
+        for bucket, quest in selected_quests:
+            self.quests[bucket].append(quest)
         self.quest_weights = _weights(
             (bucket for bucket in QUEST_BUCKETS if bucket in self.quests), config.get("quest_type_weights", {})
         )
@@ -158,8 +183,11 @@ class HighScoreSampler:
         self.close_loss_damage = repeat.get("close_loss_damage_threshold")
         self.close_win_time = repeat.get("close_win_rem_time_threshold")
         self.random_repeat_prob = float(repeat.get("random_repeat_prob", 0.0))
+        self.use_objective_high_rng = bool(repeat.get("use_objective_high_rng", True))
+        self.rng_unit_ids = frozenset(int(uid) for uid in repeat.get("high_rng_unit_ids", ()))
+        self.rng_buckets = frozenset(str(b) for b in repeat.get("high_rng_buckets", HIGH_RNG_BUCKETS))
         self.rng_keywords = tuple(str(word) for word in repeat.get(
-            "high_rng_keywords", ("反物质兽", "狙击·遗物", "黄蜂女王", "美空")
+            "high_rng_keywords", DEFAULT_HIGH_RNG_KEYWORDS
         ) if word)
         if not (1 <= self.initial_runs <= self.borderline_runs
                 and 0 <= self.min_win_rate <= self.max_win_rate <= 1
@@ -289,7 +317,8 @@ class HighScoreSampler:
         return list(dict.fromkeys(uid for value in ids if (uid := int(value)) in self.catalog.units))[:5]
 
     def _context_identity(self, quest_id, guild_id, owned, relics, gold) -> tuple:
-        return (self.catalog.db_sha256 or self.catalog.catalog_sha256, quest_id, 5, guild_id, owned, relics, gold)
+        return (self.catalog.db_sha256 or self.catalog.catalog_sha256, quest_id, self.difficulty,
+                guild_id, owned, relics, gold)
 
     def draw(self) -> tuple[BattleSample, str]:
         """Draw one state and report the selected team policy for planning statistics."""
@@ -336,7 +365,7 @@ class HighScoreSampler:
             sample_id=self._sample_id(context, team), round_id=self.round_id, source="sim",
             db_version=self.catalog.db_version,
             quest_id=quest.quest_id, canonical_wave_sig=quest.canonical_wave_sig, bucket=quest.bucket,
-            area=quest.area, difficulty=5, guild_id=guild.guild_id,
+            area=quest.area, difficulty=self.difficulty, guild_id=guild.guild_id,
             team_unit_ids=team, owned_unit_ids=owned, owned_unit_count=owned_count,
             owned_role_counts=[roles[i] for i in range(1, 9)],
             owned_talent_counts=[talents[i] for i in range(1, 6)],
@@ -412,7 +441,7 @@ class HighScoreSampler:
             gold[sample.alpha_rupee] += 1
             empty += int(not sample.relic_ids)
         return {
-            "round_id": self.round_id, "difficulty": 5, "planned_battles": count,
+            "round_id": self.round_id, "difficulty": self.difficulty, "planned_battles": count,
             "strata": dict(strata), "buckets": dict(buckets), "unique_quests": len(quests),
             "quest_counts": dict(sorted(quests.items())), "team_modes": dict(modes), "guilds": dict(guilds),
             "boundaries": {
@@ -436,13 +465,23 @@ class HighScoreSampler:
             run_seeds=seeds,
         )
 
+    def _is_high_rng_quest(self, quest_id: int) -> bool:
+        quest = self.catalog.quests[quest_id]
+        enemies = self.quest_enemies[quest_id]
+        if self.use_objective_high_rng:
+            if quest.bucket in self.rng_buckets:
+                return True
+            if any(is_high_rng_enemy_unit_id(enemy.unit_id, self.rng_unit_ids) for enemy in enemies):
+                return True
+        if self.rng_keywords:
+            names = [quest.quest_name, *(enemy.name for enemy in enemies)]
+            if any(word in name for name in names for word in self.rng_keywords):
+                return True
+        return False
+
     def _needs_repeat(self, sample: BattleSample) -> bool:
-        names = [self.catalog.quests[sample.quest_id].quest_name]
-        names.extend(enemy.name for enemy in self.quest_enemies[sample.quest_id])
         win_rate = sum(run.outcome_class == OUTCOME_WIN for run in sample.runs) / len(sample.runs)
-        return self.min_win_rate <= win_rate <= self.max_win_rate or any(
-            word in name for name in names for word in self.rng_keywords
-        ) or any(
+        return self.min_win_rate <= win_rate <= self.max_win_rate or self._is_high_rng_quest(sample.quest_id) or any(
             (self.close_loss_damage is not None and run.outcome_class != OUTCOME_WIN
              and run.damage_ratio >= self.close_loss_damage)
             or (self.close_win_time is not None and run.outcome_class == OUTCOME_WIN

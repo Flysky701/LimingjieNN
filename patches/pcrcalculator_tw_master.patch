@@ -1,0 +1,42 @@
+diff --git a/Assets/Scrips/PCRCalcularor/MainManager.cs b/Assets/Scrips/PCRCalcularor/MainManager.cs
+index c6ca3b1..3df82cf 100644
+--- a/Assets/Scrips/PCRCalcularor/MainManager.cs
++++ b/Assets/Scrips/PCRCalcularor/MainManager.cs
+@@ -934,7 +934,7 @@ namespace PCRCaculator
+                                 databaseCache.UnitRoleMasterySlotEnhanceDataDic = dbTool3.UnitRoleMasterySlotEnhanceDataDic ?? databaseCache.UnitRoleMasterySlotEnhanceDataDic;
+ 
+                                 // The character resource DB can predate ConnectRank even on a CN battle release.
+-                                var connectRankDb = dbTool.ConnectRankStatusDic.Count > 0 ? dbTool : masterRef;
++                                var connectRankDb = masterRef.ConnectRankStatusDic.Count > 0 ? masterRef : dbTool;
+                                 databaseCache.ConnectRankStatusDic = connectRankDb.ConnectRankStatusDic ?? databaseCache.ConnectRankStatusDic;
+                                 databaseCache.ConnectRankChartDic = connectRankDb.ConnectRankChartDic ?? databaseCache.ConnectRankChartDic;
+                                 databaseCache.ConnectRankBonusList = connectRankDb.ConnectRankBonusList ?? databaseCache.ConnectRankBonusList;
+@@ -1095,14 +1095,20 @@ namespace PCRCaculator
+                                             Task.Run(() => { if (dbTool2.LabyrinthEnemyParameterDic != null) databaseCache.labyrinthEnemyParameterDic.OverrideWith(dbTool2.LabyrinthEnemyParameterDic); }),
+                                             Task.Run(() => { if (dbTool2.MirageEnemyParameterDic != null) databaseCache.mirageEnemyParameterDic.OverrideWith(dbTool2.MirageEnemyParameterDic); }),
+                                             Task.Run(() => { if (dbTool2.ExtraEffectDataDic != null) databaseCache.extraEffectDataDic.TryAdd(dbTool2.ExtraEffectDataDic); }),
+-                                            Task.Run(() => { if (dbTool2.LabyrinthQuestDataDic != null) databaseCache.LabyrinthQuestDataDic.TryAdd(dbTool2.LabyrinthQuestDataDic); }),
+-                                            Task.Run(() => { if (dbTool2.LabyrinthDifficultyEnemyDataDic != null) databaseCache.LabyrinthDifficultyEnemyDataDic.TryAdd(dbTool2.LabyrinthDifficultyEnemyDataDic); }),
+-                                            Task.Run(() => { if (dbTool2.LabyrinthRelicDic != null) databaseCache.LabyrinthRelicDic.TryAdd(dbTool2.LabyrinthRelicDic); }),
+-                                            Task.Run(() => { if (dbTool2.LabyrinthRelicEffectGroupDic != null) databaseCache.LabyrinthRelicEffectGroupDic.TryAdd(dbTool2.LabyrinthRelicEffectGroupDic); }),
+-                                            Task.Run(() => { if (dbTool2.LabyrinthRelicEffectDic != null) databaseCache.LabyrinthRelicEffectDic.TryAdd(dbTool2.LabyrinthRelicEffectDic); }),
+-                                            Task.Run(() => { if (dbTool2.LabyrinthRelicMarkEffectDic != null) databaseCache.LabyrinthRelicMarkEffectDic.TryAdd(dbTool2.LabyrinthRelicMarkEffectDic); }),
+-                                            Task.Run(() => { if (dbTool2.RelicActionExecTimeDic != null) databaseCache.RelicActionExecTimeDic.TryAdd(dbTool2.RelicActionExecTimeDic); }),
+-                                            Task.Run(() => { if (dbTool2.RelicSkillExecTimeDic != null) databaseCache.RelicSkillExecTimeDic.TryAdd(dbTool2.RelicSkillExecTimeDic); })
++                                            Task.Run(() => { if (dbTool2.LabyrinthSkillActionReplaceDic != null && dbTool2.LabyrinthSkillActionReplaceDic.Count > 0) databaseCache.LabyrinthSkillActionReplaceDic = new Dictionary<int, SkillAction>(dbTool2.LabyrinthSkillActionReplaceDic); }),
++                                            Task.Run(() => { if (dbTool2.LabyrinthEnhanceNodeDic != null && dbTool2.LabyrinthEnhanceNodeDic.Count > 0) databaseCache.LabyrinthEnhanceNodeDic.OverrideWith(dbTool2.LabyrinthEnhanceNodeDic); }),
++                                            Task.Run(() => { if (dbTool2.LabyrinthEnhanceDataDic != null && dbTool2.LabyrinthEnhanceDataDic.Count > 0) databaseCache.LabyrinthEnhanceDataDic.OverrideWith(dbTool2.LabyrinthEnhanceDataDic); }),
++                                            Task.Run(() => { if (dbTool2.LabyrinthEnhanceInformationDic != null && dbTool2.LabyrinthEnhanceInformationDic.Count > 0) databaseCache.LabyrinthEnhanceInformationDic.OverrideWith(dbTool2.LabyrinthEnhanceInformationDic); }),
++                                            Task.Run(() => { if (dbTool2.LabyrinthQuestDataDic != null) databaseCache.LabyrinthQuestDataDic.OverrideWith(dbTool2.LabyrinthQuestDataDic); }),
++                                            Task.Run(() => { if (dbTool2.LabyrinthWaveGroupDataDic != null) databaseCache.LabyrinthWaveGroupDataDic.OverrideWith(dbTool2.LabyrinthWaveGroupDataDic); }),
++                                            Task.Run(() => { if (dbTool2.LabyrinthDifficultyEnemyDataDic != null) databaseCache.LabyrinthDifficultyEnemyDataDic.OverrideWith(dbTool2.LabyrinthDifficultyEnemyDataDic); }),
++                                            Task.Run(() => { if (dbTool2.LabyrinthDifficultyEffectDic != null) databaseCache.LabyrinthDifficultyEffectDic.OverrideWith(dbTool2.LabyrinthDifficultyEffectDic); }),
++                                            Task.Run(() => { if (dbTool2.LabyrinthRelicDic != null) databaseCache.LabyrinthRelicDic.OverrideWith(dbTool2.LabyrinthRelicDic); }),
++                                            Task.Run(() => { if (dbTool2.LabyrinthRelicEffectGroupDic != null) databaseCache.LabyrinthRelicEffectGroupDic.OverrideWith(dbTool2.LabyrinthRelicEffectGroupDic); }),
++                                            Task.Run(() => { if (dbTool2.LabyrinthRelicEffectDic != null) databaseCache.LabyrinthRelicEffectDic.OverrideWith(dbTool2.LabyrinthRelicEffectDic); }),
++                                            Task.Run(() => { if (dbTool2.LabyrinthRelicMarkEffectDic != null) databaseCache.LabyrinthRelicMarkEffectDic.OverrideWith(dbTool2.LabyrinthRelicMarkEffectDic); }),
++                                            Task.Run(() => { if (dbTool2.RelicActionExecTimeDic != null) databaseCache.RelicActionExecTimeDic.OverrideWith(dbTool2.RelicActionExecTimeDic); }),
++                                            Task.Run(() => { if (dbTool2.RelicSkillExecTimeDic != null) databaseCache.RelicSkillExecTimeDic.OverrideWith(dbTool2.RelicSkillExecTimeDic); })
+                                         );
+                                 }
+                                 catch (AggregateException ex) { Debug.LogError($"补充数据覆盖部分失败（非致命）: {ex.InnerExceptions?.FirstOrDefault()?.Message}"); }

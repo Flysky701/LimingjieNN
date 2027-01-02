@@ -18,6 +18,18 @@ from labyrinth_nn.data.sample_schema import (
 
 RELIC_EFFECT_ENEMY_ID = 770999901
 DIFFICULTY_5_ENVIRONMENT_ENEMY_ID = 770900501
+DIFFICULTY_ENVIRONMENT_ENEMY_IDS: tuple[int, ...] = (
+    770900101,
+    770900201,
+    770900301,
+    770900401,
+    770900501,
+    770900601,
+    770900701,
+    770900801,
+    770900901,
+    770901001,
+)
 FINAL_HP_FIELDS = ("finalhp", "currenthp", "remaininghp", "currenthitpoint")
 INITIAL_HP_FIELDS = ("initialhp", "maxhp", "starthp", "maxhitpoint")
 
@@ -54,7 +66,8 @@ def environment_enemy_ids(catalog: FeatureCatalog | None, profile: Mapping[str, 
     return (
         set(catalog.environment_enemy_ids if catalog is not None else ())
         | {int(eid) for eid in profile.get("exclude_environment_enemy_ids", ())}
-        | {RELIC_EFFECT_ENEMY_ID, DIFFICULTY_5_ENVIRONMENT_ENEMY_ID}
+        | set(DIFFICULTY_ENVIRONMENT_ENEMY_IDS)
+        | {RELIC_EFFECT_ENEMY_ID}
     )
 
 
@@ -263,6 +276,77 @@ class PcrCalculatorClient:
         final_hps = [finals[i] for i in range(len(expected_ids))] if len(finals) == len(expected_ids) else []
         return initial_hps, final_hps, has_environment_hp
 
+    @staticmethod
+    def _validation_enemy_hps(
+        validation: Mapping[str, Any] | None,
+        expected_ids: list[int],
+        enemies: Mapping[int, EnemyEntry],
+        excluded: set[int],
+        excluded_unit_ids: set[int],
+    ) -> tuple[list[int], list[int]] | None:
+        """Parse upstream PR #261 Validation.EnemyHpSnapshots when present and complete."""
+        if not isinstance(validation, Mapping):
+            return None
+        snapshots = validation.get("EnemyHpSnapshots")
+        if snapshots is None:
+            snapshots = next(
+                (v for k, v in validation.items() if k.lower().replace("_", "") == "enemyhpsnapshots"),
+                None,
+            )
+        if not isinstance(snapshots, list) or not snapshots:
+            return None
+        rows = [
+            {key.lower().replace("_", ""): value for key, value in item.items()}
+            for item in snapshots
+            if isinstance(item, Mapping)
+        ]
+        # Preserve battle slot order so duplicate enemy IDs map deterministically.
+        rows.sort(key=lambda row: int(row.get("slot") if row.get("slot") is not None else 0))
+        remaining = list(enumerate(expected_ids))
+        initials: dict[int, int] = {}
+        finals: dict[int, int] = {}
+        for fields in rows:
+            enemy_id = int(fields.get("enemyid") or 0)
+            unit_id = int(fields.get("unitid") or 0)
+            if enemy_id in excluded or (not enemy_id and unit_id in excluded_unit_ids):
+                continue
+            final_hp = fields.get("finalhp")
+            initial_max_hp = fields.get("initialmaxhp")
+            if initial_max_hp is None:
+                initial_max_hp = fields.get("initialcurrenthp")
+            if final_hp is None:
+                continue
+            if enemy_id:
+                match = next((pair for pair in remaining if pair[1] == enemy_id), None)
+            else:
+                match = next(
+                    (
+                        pair for pair in remaining
+                        if unit_id and (
+                            pair[1] == unit_id
+                            or (pair[1] in enemies and enemies[pair[1]].unit_id == unit_id)
+                        )
+                    ),
+                    None,
+                )
+            if match is None:
+                continue
+            remaining.remove(match)
+            slot, expected_eid = match
+            if initial_max_hp is None and expected_eid in enemies:
+                initial_max_hp = enemies[expected_eid].hp
+            if initial_max_hp is None:
+                return None
+            init_val = max(0, int(initial_max_hp))
+            final_val = max(0, int(final_hp))
+            if init_val > 0:
+                final_val = min(init_val, final_val)
+            initials[slot] = init_val
+            finals[slot] = final_val
+        if len(finals) != len(expected_ids) or len(initials) != len(expected_ids):
+            return None
+        return [initials[i] for i in range(len(expected_ids))], [finals[i] for i in range(len(expected_ids))]
+
     def _parse(
         self, raw: dict[str, Any], request: dict[str, Any], quest: QuestEntry | None,
         catalog: FeatureCatalog | None, excluded: set[int], excluded_unit_ids: set[int],
@@ -281,40 +365,51 @@ class PcrCalculatorClient:
         if total is None:
             total = (raw.get("OnceResult") or {}).get("currentDamage")
         enemy_ids = request["GuildEnemyList"]
-        initial_hps, finals, has_environment_hp = self._enemy_hps(
-            raw.get("EnemyList") or [], enemy_ids, catalog.enemies if catalog is not None else {},
-            excluded, excluded_unit_ids,
+        enemies_map = catalog.enemies if catalog is not None else {}
+        snap_hps = self._validation_enemy_hps(
+            raw.get("Validation"), enemy_ids, enemies_map, excluded, excluded_unit_ids,
         )
-        known_hps = [hp for hp in initial_hps if hp is not None]
-        if len(known_hps) == len(enemy_ids):
-            initial_hp = sum(known_hps)
-        elif catalog is not None and quest is not None and enemy_ids == [
-            eid for eid in quest.enemy_ids if eid and eid not in catalog.environment_enemy_ids
-        ]:
-            initial_hp = quest.wave_total_hp
+        if snap_hps is not None:
+            snap_initials, finals = snap_hps
+            initial_hp = sum(snap_initials)
+            lost_hp = max(0, initial_hp - sum(finals))
+            damage_ratio = _clip_ratio(1.0 - sum(finals) / initial_hp) if initial_hp > 0 else 0.0
         else:
-            raise SimulationError("missing initial HP for non-environment enemies in catalog and EnemyList")
-        if finals:
+            initial_hps, finals, has_environment_hp = self._enemy_hps(
+                raw.get("EnemyList") or [], enemy_ids, enemies_map,
+                excluded, excluded_unit_ids,
+            )
+            known_hps = [hp for hp in initial_hps if hp is not None]
             if len(known_hps) == len(enemy_ids):
-                lost_hp = sum(max(0, hp - final) for hp, final in zip(known_hps, finals, strict=True))
+                initial_hp = sum(known_hps)
+            elif catalog is not None and quest is not None and enemy_ids == [
+                eid for eid in quest.enemy_ids if eid and eid not in catalog.environment_enemy_ids
+            ]:
+                initial_hp = quest.wave_total_hp
             else:
-                lost_hp = max(0, initial_hp - sum(finals))
-        elif result == 0:
-            finals = [0] * len(enemy_ids)
-            lost_hp = initial_hp
-        elif total is not None and not has_environment_hp:
-            # v2.11.0 serializes configured units (including hidden effect units).
-            # Its damage telemetry is tracked separately from those configurations.
-            lost_hp = int(total)
-        else:
-            raise SimulationError("cannot account for non-environment damage without enemy HP or battle damage")
+                raise SimulationError("missing initial HP for non-environment enemies in catalog and EnemyList")
+            if finals:
+                if len(known_hps) == len(enemy_ids):
+                    lost_hp = sum(max(0, hp - final) for hp, final in zip(known_hps, finals, strict=True))
+                else:
+                    lost_hp = max(0, initial_hp - sum(finals))
+            elif result == 0:
+                finals = [0] * len(enemy_ids)
+                lost_hp = initial_hp
+            elif total is not None and not has_environment_hp:
+                # v2.11.0 serializes configured units (including hidden effect units).
+                # Its damage telemetry is tracked separately from those configurations.
+                lost_hp = int(total)
+            else:
+                raise SimulationError("cannot account for non-environment damage without enemy HP or battle damage")
+            damage_ratio = _clip_ratio(lost_hp / initial_hp) if initial_hp > 0 else 0.0
         elapsed = frames / FRAMES_PER_SECOND
         return SingleRunResult(
             seed=seed, result=result, outcome_class=outcome_class_from_sim(result, frames, limit_time),
             battle_frames=frames, limit_time=limit_time, elapsed_sec=elapsed,
             rem_time_ratio=_clip_ratio(1.0 - elapsed / limit_time),
             total_damage=int(total) if total is not None else lost_hp,
-            damage_ratio=_clip_ratio(lost_hp / initial_hp) if initial_hp > 0 else 0.0,
+            damage_ratio=damage_ratio,
             enemy_final_hps=finals,
         )
 
